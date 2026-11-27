@@ -62,9 +62,10 @@ codex-plugin-agy/
    - **Dual-surface support**: support both interactive Antigravity Desktop / `agy` TUI (`ask_question` + `WaitMsBeforeAsync: 500` native background wakeup without passing `--background` to `codex-companion.mjs`) and headless single-shot `agy -p` (no `ask_question`, synchronous completion in the same turn).
 5. **Broker Idle Auto-Shutdown**:
    - Antigravity has no `SessionEnd` hook. `scripts/app-server-broker.mjs` implements an idle auto-shutdown timer (`DEFAULT_IDLE_TIMEOUT_MS = 15 * 60 * 1000`, overridable via `CODEX_COMPANION_BROKER_IDLE_MS`) so detached brokers exit cleanly and clean up sockets/pipes and PID files when idle.
-6. **Windows PowerShell Safety**:
+6. **Windows PowerShell & Discovery Safety**:
    - Pass complex or multi-line task prompts via `--prompt-file "<path>"` rather than inline shell arguments.
    - Keep `shell: false` for all git invocations in `scripts/lib/git.mjs`.
+   - When installing locally into `~/.gemini/config/plugins/codex-plugin-agy` on Windows, use a real directory (`git clone`) rather than an NTFS Junction (`mklink /J`), as Antigravity's `os.ReadDir` scanner skips reparse points.
 
 ---
 

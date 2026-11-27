@@ -32,23 +32,24 @@ Use OpenAI Codex natively inside **Antigravity Desktop App (Antigravity 2.0 / ID
 agy plugin install https://github.com/helebest/codex-plugin-agy
 ```
 
-### Option 2: Install from Local Clone (Recommended for Development)
+### Option 2: Clone Directly into Global Plugins Directory (Recommended)
 
-Clone this repository and link or place it under `~/.gemini/config/plugins/codex-plugin-agy`:
+Clone this repository directly into `~/.gemini/config/plugins/codex-plugin-agy` (update anytime with `git pull`):
 
 **Windows (PowerShell):**
 
 ```powershell
-git clone https://github.com/helebest/codex-plugin-agy.git "$env:USERPROFILE\Projects\codex-plugin-agy"
-New-Item -ItemType Junction -Path "$env:USERPROFILE\.gemini\config\plugins\codex-plugin-agy" -Target "$env:USERPROFILE\Projects\codex-plugin-agy"
+git clone https://github.com/helebest/codex-plugin-agy.git "$env:USERPROFILE\.gemini\config\plugins\codex-plugin-agy"
 ```
 
 **macOS / Linux:**
 
 ```bash
-git clone https://github.com/helebest/codex-plugin-agy.git ~/Projects/codex-plugin-agy
-ln -s ~/Projects/codex-plugin-agy ~/.gemini/config/plugins/codex-plugin-agy
+git clone https://github.com/helebest/codex-plugin-agy.git ~/.gemini/config/plugins/codex-plugin-agy
 ```
+
+> [!TIP]
+> On Windows, clone or copy a real directory into `~/.gemini/config/plugins/` rather than creating an NTFS Junction (`mklink /J`), because Antigravity's directory scanner skips reparse points during one-level plugin discovery. If developing from a separate folder, register its parent directory via `~/.gemini/config/plugins.json`.
 
 Then verify setup inside Antigravity Desktop or `agy`:
 
