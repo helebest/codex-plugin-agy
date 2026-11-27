@@ -1,0 +1,26 @@
+{
+  "name": "codex-plugin-agy",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Use OpenAI Codex inside Antigravity Desktop and agy CLI for code reviews, adversarial reviews, stop-time review gates, and rescue task delegation.",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/helebest/codex-plugin-agy.git"
+  },
+  "engines": {
+    "node": ">=18.18.0"
+  },
+  "scripts": {
+    "bump-version": "node scripts/bump-version.mjs",
+    "check-version": "node scripts/bump-version.mjs --check",
+    "prebuild": "node -e \"import('node:fs').then(fs => fs.mkdirSync('.generated/app-server-types', { recursive: true }))\" && codex app-server generate-ts --out .generated/app-server-types",
+    "build": "tsc -p tsconfig.app-server.json",
+    "test": "node --test tests/*.test.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^25.5.0",
+    "typescript": "^6.0.2"
+  }
+}

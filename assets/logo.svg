@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none">
+  <defs>
+    <linearGradient id="bg-grad" x1="14" y1="14" x2="114" y2="114" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0F172A" />
+      <stop offset="100%" stop-color="#1E293B" />
+    </linearGradient>
+    <linearGradient id="accent-grad" x1="30" y1="30" x2="98" y2="98" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" />
+      <stop offset="55%" stop-color="#34D399" />
+      <stop offset="100%" stop-color="#A78BFA" />
+    </linearGradient>
+  </defs>
+  <!-- ~11% transparent outer margin around the 100x100 badge -->
+  <rect x="14" y="14" width="100" height="100" rx="24" fill="url(#bg-grad)" stroke="url(#accent-grad)" stroke-width="4" />
+  <!-- Outer hexagonal orbital frame -->
+  <path
+    d="M64 28L94 45.32V80.68L64 98L34 80.68V45.32L64 28Z"
+    stroke="url(#accent-grad)"
+    stroke-width="3.5"
+    stroke-linejoin="round"
+    opacity="0.9"
+  />
+  <!-- Bold command chevron and underscore -->
+  <path
+    d="M46 53L60 64L46 75"
+    stroke="#F8FAFC"
+    stroke-width="6.5"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+  <path
+    d="M65 75H83"
+    stroke="#34D399"
+    stroke-width="6.5"
+    stroke-linecap="round"
+  />
+  <!-- Accent node dot -->
+  <circle cx="84" cy="52" r="4.5" fill="#38BDF8" />
+</svg>

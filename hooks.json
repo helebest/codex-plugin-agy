@@ -1,0 +1,11 @@
+{
+  "codex-stop-review-gate": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node ./scripts/stop-review-gate-hook.mjs",
+        "timeout": 900
+      }
+    ]
+  }
+}
