@@ -2539,7 +2539,7 @@ test("stop hook fails open on Codex runtime errors and timeouts and warns about 
 
   const slowRepo = makeTempDir();
   const slowBinDir = makeTempDir();
-  installFakeCodex(slowBinDir, "slow-task");
+  installFakeCodex(slowBinDir, "interruptible-slow-task");
   initGitRepo(slowRepo);
   fs.writeFileSync(path.join(slowRepo, "README.md"), "hello\n");
   run("git", ["add", "README.md"], { cwd: slowRepo });
