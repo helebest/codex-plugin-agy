@@ -1,7 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { renderCancelReport, renderJobStatusReport, renderReviewResult, renderStatusReport, renderStoredJobResult } from "../scripts/lib/render.mjs";
+import {
+  renderCancelReport,
+  renderJobStatusReport,
+  renderReviewResult,
+  renderStatusReport,
+  renderStoredJobResult,
+  validateReviewResultSchema
+} from "../scripts/lib/render.mjs";
 
 test("renderReviewResult degrades gracefully when JSON is missing required review fields", () => {
   const output = renderReviewResult(
@@ -55,7 +62,83 @@ test("renderStoredJobResult prefers rendered output for structured review jobs",
   assert.match(output, /^# Codex Adversarial Review/);
   assert.doesNotMatch(output, /^\{/);
   assert.match(output, /Codex session ID: thr_123/);
-  assert.match(output, /Resume in Codex: codex resume thr_123/);
+  assert.doesNotMatch(output, /Resume in Codex:/);
+});
+
+test("renderStoredJobResult includes codex resume command only for resumable task threads", () => {
+  const taskOutput = renderStoredJobResult(
+    {
+      id: "task-123",
+      status: "completed",
+      title: "Codex Task",
+      jobClass: "task",
+      resumable: true,
+      threadId: "thr_task_123"
+    },
+    {
+      threadId: "thr_task_123",
+      resumable: true,
+      result: { rawOutput: "Fixed the bug." }
+    }
+  );
+  assert.match(taskOutput, /Codex session ID: thr_task_123/);
+  assert.match(taskOutput, /Resume in Codex: codex resume thr_task_123/);
+
+  const stopGateOutput = renderStoredJobResult(
+    {
+      id: "stop-gate-1",
+      status: "completed",
+      title: "Codex Stop Gate Review",
+      kind: "stop-review-gate",
+      jobClass: "stop-gate",
+      resumable: false,
+      threadId: "thr_stop_1"
+    },
+    {
+      threadId: "thr_stop_1",
+      resumable: false,
+      result: { rawOutput: "ALLOW: clean." }
+    }
+  );
+  assert.match(stopGateOutput, /Codex session ID: thr_stop_1/);
+  assert.doesNotMatch(stopGateOutput, /Resume in Codex:/);
+});
+
+test("validateReviewResultSchema enforces review-output.schema.json constraints", () => {
+  const valid = {
+    verdict: "needs-attention",
+    summary: "One finding.",
+    findings: [
+      {
+        severity: "high",
+        title: "Race condition",
+        body: "Concurrent writes can collide.",
+        file: "scripts/lib/state.mjs",
+        line_start: 10,
+        line_end: 20,
+        confidence: 0.9,
+        recommendation: "Add a cross-process lock."
+      }
+    ],
+    next_steps: ["Add concurrency tests."]
+  };
+  assert.equal(validateReviewResultSchema(valid), null);
+  assert.match(validateReviewResultSchema({ ...valid, verdict: "maybe" }), /verdict/i);
+  assert.match(validateReviewResultSchema({ ...valid, extra: true }), /Unexpected top-level property/i);
+  assert.match(
+    validateReviewResultSchema({
+      ...valid,
+      findings: [{ ...valid.findings[0], confidence: 1.5 }]
+    }),
+    /confidence/i
+  );
+  assert.match(
+    validateReviewResultSchema({
+      ...valid,
+      next_steps: [""]
+    }),
+    /next_steps\[0\]/
+  );
 });
 
 test("renderStatusReport, renderJobStatusReport, and renderCancelReport emit Antigravity slash commands", () => {

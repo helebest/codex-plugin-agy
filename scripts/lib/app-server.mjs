@@ -1,5 +1,5 @@
 /**
- * @typedef {Error & { data?: unknown, rpcCode?: number }} ProtocolError
+ * @typedef {Error & { data?: unknown, rpcCode?: number, code?: string }} ProtocolError
  * @typedef {import("./app-server-protocol").AppServerMethod} AppServerMethod
  * @typedef {import("./app-server-protocol").AppServerNotification} AppServerNotification
  * @typedef {import("./app-server-protocol").AppServerNotificationHandler} AppServerNotificationHandler
@@ -17,6 +17,7 @@ import {
   clearBrokerSession,
   ensureBrokerSession,
   loadBrokerSession,
+  loadBrokerTokenForEndpoint,
   teardownBrokerSession
 } from "./broker-lifecycle.mjs";
 import { resolveSpawnSpec, terminateProcessTree } from "./process.mjs";
@@ -66,19 +67,93 @@ class AppServerClientBase {
     this.nextId = 1;
     this.stderr = "";
     this.closed = false;
+    this.exitResolved = false;
     this.exitError = null;
+    this.transportClosed = false;
+    this.transportCloseStarted = false;
     /** @type {AppServerNotificationHandler | null} */
     this.notificationHandler = null;
+    /** @type {Set<(error: Error) => void>} */
+    this.exitListeners = new Set();
     this.lineBuffer = "";
     this.transport = "unknown";
 
     this.exitPromise = new Promise((resolve) => {
       this.resolveExit = resolve;
     });
+    this.transportExitPromise = new Promise((resolve) => {
+      this.resolveTransportExit = resolve;
+    });
+  }
+
+  markTransportClosed() {
+    if (this.transportClosed) {
+      return;
+    }
+    this.transportClosed = true;
+    this.resolveTransportExit(undefined);
+  }
+
+  abortTransport() {
+    this.markTransportClosed();
+  }
+
+  handleProtocolError(error) {
+    this.handleExit(error);
+    this.abortTransport();
   }
 
   setNotificationHandler(handler) {
     this.notificationHandler = handler;
+  }
+
+  /**
+   * @param {(error: Error) => void} listener
+   * @returns {() => void}
+   */
+  onExit(listener) {
+    if (typeof listener !== "function") {
+      return () => {};
+    }
+    if (this.exitResolved) {
+      const disconnectError = this.exitError ?? new Error("codex app-server connection closed.");
+      queueMicrotask(() => {
+        try {
+          listener(disconnectError);
+        } catch {
+          // Ignore listener errors.
+        }
+      });
+      return () => {};
+    }
+    this.exitListeners.add(listener);
+    return () => {
+      this.exitListeners.delete(listener);
+    };
+  }
+
+  /**
+   * @param {string} method
+   * @param {unknown} params
+   * @returns {Promise<any>}
+   */
+  sendRawRequest(method, params) {
+    if (this.closed || this.exitResolved) {
+      return Promise.reject(this.exitError ?? new Error("codex app-server client is closed."));
+    }
+
+    const id = this.nextId;
+    this.nextId += 1;
+
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, { resolve, reject, method });
+      try {
+        this.sendMessage({ id, method, params });
+      } catch (error) {
+        this.pending.delete(id);
+        reject(error);
+      }
+    });
   }
 
   /**
@@ -88,24 +163,18 @@ class AppServerClientBase {
    * @returns {Promise<import("./app-server-protocol").AppServerResponse<M>>}
    */
   request(method, params) {
-    if (this.closed) {
-      throw new Error("codex app-server client is closed.");
-    }
-
-    const id = this.nextId;
-    this.nextId += 1;
-
-    return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject, method });
-      this.sendMessage({ id, method, params });
-    });
+    return this.sendRawRequest(method, params);
   }
 
   notify(method, params = {}) {
-    if (this.closed) {
+    if (this.closed || this.exitResolved) {
       return;
     }
-    this.sendMessage({ method, params });
+    try {
+      this.sendMessage({ method, params });
+    } catch (error) {
+      this.handleExit(error instanceof Error ? error : new Error(String(error)));
+    }
   }
 
   handleChunk(chunk) {
@@ -128,7 +197,12 @@ class AppServerClientBase {
     try {
       message = JSON.parse(line);
     } catch (error) {
-      this.handleExit(createProtocolError(`Failed to parse codex app-server JSONL: ${error.message}`, { line }));
+      this.handleProtocolError(createProtocolError(`Failed to parse codex app-server JSONL: ${error.message}`, { line }));
+      return;
+    }
+
+    if (!message || typeof message !== "object" || Array.isArray(message)) {
+      this.handleProtocolError(createProtocolError("Invalid codex app-server JSONL frame: expected JSON object.", { line }));
       return;
     }
 
@@ -170,12 +244,25 @@ class AppServerClientBase {
     }
 
     this.exitResolved = true;
+    this.closed = true;
     this.exitError = error ?? null;
+    const disconnectError = this.exitError ?? new Error("codex app-server connection closed.");
 
     for (const pending of this.pending.values()) {
-      pending.reject(this.exitError ?? new Error("codex app-server connection closed."));
+      pending.reject(disconnectError);
     }
     this.pending.clear();
+
+    const listeners = [...this.exitListeners];
+    this.exitListeners.clear();
+    for (const listener of listeners) {
+      try {
+        listener(disconnectError);
+      } catch {
+        // Ignore exit listener errors.
+      }
+    }
+
     this.resolveExit(undefined);
   }
 
@@ -206,11 +293,18 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
     this.proc.stdout.setEncoding("utf8");
     this.proc.stderr.setEncoding("utf8");
 
+    this.proc.stdin.on("error", (error) => {
+      if (!this.closed) {
+        this.handleExit(error);
+      }
+    });
+
     this.proc.stderr.on("data", (chunk) => {
       this.stderr += chunk;
     });
 
     this.proc.on("error", (error) => {
+      this.markTransportClosed();
       this.handleExit(error);
     });
 
@@ -222,6 +316,7 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
           : createProtocolError(
               `codex app-server exited unexpectedly (${signal ? `signal ${signal}` : `exit ${code}`}).${stderr ? `\n${stderr}` : ""}`
             );
+      this.markTransportClosed();
       this.handleExit(detail);
     });
 
@@ -237,47 +332,79 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
     this.notify("initialized", {});
   }
 
-  async close() {
-    if (this.closed) {
-      await this.exitPromise;
+  abortTransport() {
+    if (this.transportCloseStarted || this.transportClosed) {
       return;
     }
-
-    this.closed = true;
+    this.transportCloseStarted = true;
 
     if (this.readline) {
       this.readline.close();
     }
 
-    if (this.proc && !this.proc.killed) {
-      this.proc.stdin.end();
-      setTimeout(() => {
-        if (this.proc && !this.proc.killed && this.proc.exitCode === null) {
-          // On Windows with shell: true, the direct child is cmd.exe.
-          // Use terminateProcessTree to kill the entire tree including
-          // the grandchild node process.
-          if (process.platform === "win32") {
-            try {
-              terminateProcessTree(this.proc.pid);
-            } catch {
-              // Best-effort cleanup inside an unref'd timer — swallow errors
-              // to avoid crashing the host process during shutdown.
-            }
-          } else {
-            this.proc.kill("SIGTERM");
-          }
-        }
-      }, 50).unref?.();
+    if (!this.proc || this.proc.exitCode !== null || this.proc.signalCode !== null) {
+      this.markTransportClosed();
+      return;
     }
 
+    try {
+      this.proc.stdin.end();
+    } catch {
+      // Ignore already-closed stdin.
+    }
+
+    setTimeout(() => {
+      if (this.transportClosed || !this.proc || this.proc.exitCode !== null) {
+        return;
+      }
+      if (process.platform === "win32") {
+        try {
+          terminateProcessTree(this.proc.pid);
+        } catch {
+          // Best-effort cleanup inside an unref'd timer.
+        }
+      } else {
+        try {
+          this.proc.kill("SIGTERM");
+        } catch {
+          // Ignore ESRCH.
+        }
+      }
+    }, 50).unref?.();
+
+    // Escalate if the child process ignores stdin EOF and SIGTERM.
+    setTimeout(() => {
+      if (this.transportClosed || !this.proc || this.proc.exitCode !== null) {
+        return;
+      }
+      if (process.platform === "win32") {
+        try {
+          terminateProcessTree(this.proc.pid);
+        } catch {
+          // Best-effort cleanup.
+        }
+      } else {
+        try {
+          this.proc.kill("SIGKILL");
+        } catch {
+          // Ignore ESRCH.
+        }
+      }
+    }, 500).unref?.();
+  }
+
+  async close() {
+    this.closed = true;
+    this.abortTransport();
+    await this.transportExitPromise;
     await this.exitPromise;
   }
 
   sendMessage(message) {
     const line = `${JSON.stringify(message)}\n`;
     const stdin = this.proc?.stdin;
-    if (!stdin) {
-      throw new Error("codex app-server stdin is not available.");
+    if (this.closed || this.exitResolved || !stdin || stdin.destroyed || !stdin.writable) {
+      throw this.exitError ?? new Error("codex app-server stdin is not available.");
     }
     stdin.write(line);
   }
@@ -288,27 +415,41 @@ class BrokerCodexAppServerClient extends AppServerClientBase {
     super(cwd, options);
     this.transport = "broker";
     this.endpoint = options.brokerEndpoint;
+    this.brokerToken = options.brokerToken ?? loadBrokerTokenForEndpoint(this.endpoint);
   }
 
   async initialize() {
     await new Promise((resolve, reject) => {
+      let connected = false;
       const target = parseBrokerEndpoint(this.endpoint);
       this.socket = net.createConnection({ path: target.path });
       this.socket.setEncoding("utf8");
-      this.socket.on("connect", resolve);
+      this.socket.on("connect", () => {
+        connected = true;
+        resolve();
+      });
       this.socket.on("data", (chunk) => {
         this.handleChunk(chunk);
       });
       this.socket.on("error", (error) => {
-        if (!this.exitResolved) {
+        if (!connected) {
           reject(error);
         }
         this.handleExit(error);
       });
       this.socket.on("close", () => {
+        const closeError = this.exitError ?? new Error("codex app-server broker connection closed.");
+        if (!connected) {
+          reject(closeError);
+        }
+        this.markTransportClosed();
         this.handleExit(this.exitError);
       });
     });
+
+    if (this.brokerToken) {
+      await this.sendRawRequest("broker/auth", { token: this.brokerToken });
+    }
 
     await this.request("initialize", {
       clientInfo: this.options.clientInfo ?? DEFAULT_CLIENT_INFO,
@@ -317,69 +458,119 @@ class BrokerCodexAppServerClient extends AppServerClientBase {
     this.notify("initialized", {});
   }
 
-  async close() {
-    if (this.closed) {
-      await this.exitPromise;
+  abortTransport() {
+    if (this.transportCloseStarted || this.transportClosed) {
+      return;
+    }
+    this.transportCloseStarted = true;
+
+    if (!this.socket || this.socket.destroyed) {
+      this.markTransportClosed();
       return;
     }
 
-    this.closed = true;
-    if (this.socket) {
-      this.socket.end();
+    if (this.exitError) {
+      this.socket.destroy();
+      return;
     }
+
+    this.socket.end();
+    setTimeout(() => {
+      if (!this.transportClosed && this.socket && !this.socket.destroyed) {
+        this.socket.destroy();
+      }
+    }, 150).unref?.();
+  }
+
+  async close() {
+    this.closed = true;
+    this.abortTransport();
+    await this.transportExitPromise;
     await this.exitPromise;
   }
 
   sendMessage(message) {
     const line = `${JSON.stringify(message)}\n`;
     const socket = this.socket;
-    if (!socket) {
-      throw new Error("codex app-server broker connection is not connected.");
+    if (this.closed || this.exitResolved || !socket || socket.destroyed || !socket.writable) {
+      throw this.exitError ?? new Error("codex app-server broker connection is not connected.");
     }
     socket.write(line);
   }
 }
 
+function isRecoverableBrokerConnectError(error) {
+  const code = error?.code;
+  if (code === "ENOENT" || code === "ECONNREFUSED" || code === "ECONNRESET" || code === "EPIPE") {
+    return true;
+  }
+  const message = String(error?.message ?? "");
+  return (
+    message.includes("broker connection closed") ||
+    message.includes("app-server connection closed") ||
+    message.includes("Upstream Codex app-server is not available")
+  );
+}
+
 export class CodexAppServerClient {
+  /**
+   * @param {string} cwd
+   * @param {CodexAppServerClientOptions} [options]
+   */
   static async connect(cwd, options = {}) {
+    const env = options.env ?? process.env;
     let brokerEndpoint = null;
-    let loadedSession = null;
+    let brokerToken = options.brokerToken ?? null;
+    let discoveredSession = null;
+
     if (!options.disableBroker) {
-      brokerEndpoint = options.brokerEndpoint ?? options.env?.[BROKER_ENDPOINT_ENV] ?? process.env[BROKER_ENDPOINT_ENV] ?? null;
+      const explicitEndpoint =
+        options.brokerEndpoint ?? options.env?.[BROKER_ENDPOINT_ENV] ?? process.env[BROKER_ENDPOINT_ENV] ?? null;
+      brokerEndpoint = explicitEndpoint;
+
       if (!brokerEndpoint && options.reuseExistingBroker) {
-        loadedSession = loadBrokerSession(cwd);
-        brokerEndpoint = loadedSession?.endpoint ?? null;
+        discoveredSession = loadBrokerSession(cwd, { env });
+        brokerEndpoint = discoveredSession?.endpoint ?? null;
+        brokerToken = discoveredSession?.token ?? brokerToken;
       }
       if (!brokerEndpoint && !options.reuseExistingBroker) {
-        const brokerSession = await ensureBrokerSession(cwd, { env: options.env });
-        brokerEndpoint = brokerSession?.endpoint ?? null;
+        discoveredSession = await ensureBrokerSession(cwd, { env });
+        brokerEndpoint = discoveredSession?.endpoint ?? null;
+        brokerToken = discoveredSession?.token ?? brokerToken;
       }
     }
+
     const client = brokerEndpoint
-      ? new BrokerCodexAppServerClient(cwd, { ...options, brokerEndpoint })
+      ? new BrokerCodexAppServerClient(cwd, { ...options, brokerEndpoint, brokerToken })
       : new SpawnedCodexAppServerClient(cwd, options);
     try {
       await client.initialize();
       return client;
     } catch (error) {
       const canFallbackToDirect =
-        brokerEndpoint &&
-        options.reuseExistingBroker &&
-        (error?.code === "ENOENT" || error?.code === "ECONNREFUSED");
+        Boolean(brokerEndpoint) &&
+        Boolean(discoveredSession) &&
+        isRecoverableBrokerConnectError(error);
       if (!canFallbackToDirect) {
+        await client.close().catch(() => {});
         throw error;
       }
 
       await client.close().catch(() => {});
-      if (loadedSession && (loadedSession.pidFile || Number.isFinite(loadedSession.pid))) {
+      if (discoveredSession && (discoveredSession.pidFile || Number.isFinite(discoveredSession.pid))) {
         teardownBrokerSession({
-          endpoint: loadedSession.endpoint ?? null,
-          pidFile: loadedSession.pidFile ?? null,
-          logFile: loadedSession.logFile ?? null,
-          sessionDir: loadedSession.sessionDir ?? null,
+          endpoint: discoveredSession.endpoint ?? null,
+          pidFile: discoveredSession.pidFile ?? null,
+          logFile: discoveredSession.logFile ?? null,
+          tokenFile: discoveredSession.tokenFile ?? null,
+          sessionDir: discoveredSession.sessionDir ?? null,
           pid: null
         });
-        clearBrokerSession(cwd);
+        clearBrokerSession(cwd, {
+          env,
+          instanceId: discoveredSession.instanceId ?? null,
+          endpoint: discoveredSession.endpoint ?? null
+        });
       }
 
       const directClient = new SpawnedCodexAppServerClient(cwd, options);

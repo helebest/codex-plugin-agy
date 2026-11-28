@@ -15,6 +15,7 @@ Check whether the local `codex` CLI and authentication are ready, and optionally
 - Always pass a **literal** path in `run_command`: `node "<plugin_root>/scripts/codex-companion.mjs" setup --json ...`.
 - **Never** use shell variables (`$VAR`, `${VAR}`), command substitutions (`$(...)`), or command chaining (`&&`, `;`).
 - Run `codex-companion.mjs` and `npm install` commands with `BypassSandbox: true`.
+- When `Conversation ID` is present in `<user_information>`, pass `--session-id "<Conversation ID>"` as a literal argument (never via shell variable expansion).
 
 ## Steps
 

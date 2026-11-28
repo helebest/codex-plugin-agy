@@ -2,6 +2,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
+import { fileURLToPath } from "node:url";
 
 const VERSION_PATTERN = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
 
@@ -111,18 +112,33 @@ function requireObject(value, label) {
   }
 }
 
-function readJson(root, file) {
+function readJson(root, file, fsImpl = fs) {
   const filePath = path.join(root, file);
-  return JSON.parse(fs.readFileSync(filePath, "utf8"));
+  const raw = fsImpl.readFileSync(filePath, "utf8");
+  const json = JSON.parse(raw);
+  requireObject(json, file);
+  return { filePath, raw, json };
 }
 
-function writeJson(root, file, json) {
-  const filePath = path.join(root, file);
-  fs.writeFileSync(filePath, `${JSON.stringify(json, null, 2)}\n`);
+function safeUnlink(filePath, fsImpl = fs) {
+  try {
+    fsImpl.unlinkSync(filePath);
+  } catch (error) {
+    if (error?.code !== "ENOENT") {
+      // Ignore best-effort cleanup errors.
+    }
+  }
+}
+
+function makeTempPath(filePath, suffix) {
+  return path.join(
+    path.dirname(filePath),
+    `.${path.basename(filePath)}.bump-${process.pid}-${Date.now()}-${suffix}.tmp`
+  );
 }
 
 function readPackageVersion(root) {
-  const packageJson = readJson(root, "package.json");
+  const { json: packageJson } = readJson(root, "package.json");
   if (typeof packageJson.version !== "string") {
     throw new Error("package.json version must be a string.");
   }
@@ -130,11 +146,12 @@ function readPackageVersion(root) {
   return packageJson.version;
 }
 
-function checkVersions(root, expectedVersion) {
+export function checkVersions(root, expectedVersion, options = {}) {
+  const fsImpl = options.fsImpl ?? fs;
   const mismatches = [];
 
   for (const target of TARGETS) {
-    const json = readJson(root, target.file);
+    const { json } = readJson(root, target.file, fsImpl);
     for (const value of target.values) {
       const actual = value.get(json);
       if (actual !== expectedVersion) {
@@ -146,11 +163,14 @@ function checkVersions(root, expectedVersion) {
   return mismatches;
 }
 
-function bumpVersion(root, version) {
-  const changedFiles = [];
+export function bumpVersion(root, version, options = {}) {
+  validateVersion(version);
+  const fsImpl = options.fsImpl ?? fs;
 
+  // Phase 1: read, validate, and stage all updated manifest payloads in memory before touching disk.
+  const plannedWrites = [];
   for (const target of TARGETS) {
-    const json = readJson(root, target.file);
+    const { filePath, raw, json } = readJson(root, target.file, fsImpl);
     const before = JSON.stringify(json);
 
     for (const value of target.values) {
@@ -158,12 +178,82 @@ function bumpVersion(root, version) {
     }
 
     if (JSON.stringify(json) !== before) {
-      writeJson(root, target.file, json);
-      changedFiles.push(target.file);
+      plannedWrites.push({
+        file: target.file,
+        filePath,
+        originalText: raw,
+        nextText: `${JSON.stringify(json, null, 2)}\n`,
+        tempPath: null
+      });
     }
   }
 
-  return changedFiles;
+  if (plannedWrites.length === 0) {
+    return [];
+  }
+
+  // Phase 2: write all staged payloads to sibling temporary files.
+  const staged = [];
+  try {
+    for (let i = 0; i < plannedWrites.length; i += 1) {
+      const entry = plannedWrites[i];
+      const tempPath = makeTempPath(entry.filePath, `stage-${i}`);
+      fsImpl.writeFileSync(tempPath, entry.nextText, "utf8");
+      entry.tempPath = tempPath;
+      staged.push(entry);
+    }
+  } catch (error) {
+    for (const entry of staged) {
+      if (entry.tempPath) {
+        safeUnlink(entry.tempPath, fsImpl);
+      }
+    }
+    throw error;
+  }
+
+  // Phase 3: atomically swap staged files into place, rolling back already-swapped files on failure.
+  const committed = [];
+  try {
+    for (const entry of plannedWrites) {
+      fsImpl.renameSync(entry.tempPath, entry.filePath);
+      entry.tempPath = null;
+      committed.push(entry);
+    }
+  } catch (error) {
+    for (const entry of plannedWrites) {
+      if (entry.tempPath) {
+        safeUnlink(entry.tempPath, fsImpl);
+        entry.tempPath = null;
+      }
+    }
+
+    const rollbackErrors = [];
+    for (let i = committed.length - 1; i >= 0; i -= 1) {
+      const entry = committed[i];
+      const rollbackTemp = makeTempPath(entry.filePath, `rollback-${i}`);
+      try {
+        fsImpl.writeFileSync(rollbackTemp, entry.originalText, "utf8");
+        fsImpl.renameSync(rollbackTemp, entry.filePath);
+      } catch {
+        safeUnlink(rollbackTemp, fsImpl);
+        try {
+          fsImpl.writeFileSync(entry.filePath, entry.originalText, "utf8");
+        } catch (rollbackError) {
+          rollbackErrors.push(
+            `${entry.file}: ${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}`
+          );
+        }
+      }
+    }
+
+    if (rollbackErrors.length > 0) {
+      const detail = error instanceof Error ? error.message : String(error);
+      throw new Error(`${detail}\nRollback also failed for:\n${rollbackErrors.join("\n")}`);
+    }
+    throw error;
+  }
+
+  return committed.map((entry) => entry.file);
 }
 
 function main() {
@@ -193,9 +283,14 @@ function main() {
   console.log(`Set version metadata to ${version}: ${touched}.`);
 }
 
-try {
-  main();
-} catch (error) {
-  console.error(error instanceof Error ? error.message : String(error));
-  process.exitCode = 1;
+const isDirectRun =
+  Boolean(process.argv[1]) && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+
+if (isDirectRun) {
+  try {
+    main();
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exitCode = 1;
+  }
 }

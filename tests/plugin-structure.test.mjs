@@ -121,6 +121,7 @@ test("agents/codex-rescue.md defines a valid Antigravity subagent", () => {
   assert.ok(fields.description && fields.description.length > 10);
   assert.match(body, /--prompt-file/);
   assert.match(body, /BypassSandbox:\s*true/);
+  assert.match(body, /--session-id "<Conversation ID>"/);
   assert.doesNotMatch(body, /CLAUDE_PLUGIN_ROOT|codex:codex-rescue/);
 });
 
@@ -153,6 +154,7 @@ test("all 8 skills have compliant frontmatters, literal node paths, and embedded
     if (skillName.startsWith("codex-")) {
       assert.match(body, /node "<plugin_root>\/scripts\/codex-companion\.mjs"/);
       assert.match(body, /BypassSandbox:\s*true/);
+      assert.match(body, /--session-id "<Conversation ID>"/);
     }
   }
 

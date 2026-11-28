@@ -15,6 +15,7 @@ Inspect active and recent Codex companion jobs for the current repository.
 - Always pass a **literal** path in `run_command`: `node "<plugin_root>/scripts/codex-companion.mjs" status ...`.
 - **Never** use shell variables (`$VAR`, `${VAR}`), command substitutions (`$(...)`), or command chaining (`&&`, `;`).
 - Run with `BypassSandbox: true` (`WaitMsBeforeAsync: 5000`, or `WaitMsBeforeAsync: 10000` and `NotificationTimeoutSeconds: 600` when `--wait` is passed).
+- When `Conversation ID` is present in `<user_information>`, pass `--session-id "<Conversation ID>"` as a literal argument (never via shell variable expansion).
 
 ## Execution
 
