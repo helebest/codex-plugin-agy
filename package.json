@@ -1,6 +1,6 @@
 {
   "name": "codex-plugin-agy",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "private": true,
   "type": "module",
   "description": "Use OpenAI Codex inside Antigravity Desktop and agy CLI for code reviews, adversarial reviews, stop-time review gates, and rescue task delegation.",
