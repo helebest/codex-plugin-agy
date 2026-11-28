@@ -150,17 +150,41 @@ export function binaryAvailable(command, versionArgs = ["--version"], options = 
   return { available: true, detail: result.stdout.trim() || result.stderr.trim() || "ok" };
 }
 
+function isLinuxZombieProcess(pid, options = {}) {
+  const fsImpl = options.fsImpl ?? fs;
+  try {
+    const statRaw = fsImpl.readFileSync(`/proc/${pid}/stat`, "utf8");
+    const closeParen = statRaw.lastIndexOf(")");
+    if (closeParen === -1) {
+      return false;
+    }
+    const state = statRaw.slice(closeParen + 1).trim().split(/\s+/)[0];
+    return state === "Z" || state === "X" || state === "x";
+  } catch {
+    return false;
+  }
+}
+
 export function isProcessAlive(pid, options = {}) {
   if (!Number.isInteger(pid) || pid <= 0) {
     return false;
   }
   const killImpl = options.killImpl ?? process.kill.bind(process);
+  const platform = options.platform ?? process.platform;
+  let alive;
   try {
     killImpl(pid, 0);
-    return true;
+    alive = true;
   } catch (error) {
-    return error?.code !== "ESRCH";
+    alive = error?.code !== "ESRCH";
   }
+  if (!alive) {
+    return false;
+  }
+  if (platform === "linux" && (options.fsImpl || !options.killImpl) && isLinuxZombieProcess(pid, options)) {
+    return false;
+  }
+  return true;
 }
 
 function readLinuxProcessStartTimeMs(pid, options = {}) {

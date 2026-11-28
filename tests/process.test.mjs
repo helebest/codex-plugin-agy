@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import {
   binaryAvailable,
   getProcessInfo,
+  isProcessAlive,
   resolveSpawnSpec,
   runCommand,
   runCommandChecked,
@@ -313,4 +314,30 @@ test("getProcessInfo captures macOS/BSD startTimeMs and name via ps etimes", () 
   assert.equal(info.name, "node");
   assert.equal(info.commandLine, "/usr/local/bin/node /plugin/scripts/codex-companion.mjs task hello");
   assert.ok(info.startTimeMs >= before - 46_000 && info.startTimeMs <= after - 44_000);
+});
+
+test("isProcessAlive treats Linux zombie processes as exited", () => {
+  const zombieAlive = isProcessAlive(4242, {
+    platform: "linux",
+    killImpl() {},
+    fsImpl: {
+      readFileSync(filePath) {
+        assert.equal(filePath, "/proc/4242/stat");
+        return "4242 (node) Z 1 4242 4242 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 12345 0 0\n";
+      }
+    }
+  });
+  assert.equal(zombieAlive, false);
+
+  const sleepingAlive = isProcessAlive(4242, {
+    platform: "linux",
+    killImpl() {},
+    fsImpl: {
+      readFileSync(filePath) {
+        assert.equal(filePath, "/proc/4242/stat");
+        return "4242 (node) S 1 4242 4242 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 12345 0 0\n";
+      }
+    }
+  });
+  assert.equal(sleepingAlive, true);
 });

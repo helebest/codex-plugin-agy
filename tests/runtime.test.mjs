@@ -2537,16 +2537,24 @@ test("stop hook fails open on Codex runtime errors and timeouts and warns about 
   assert.match(failedRun.stderr, /fail-open/i);
   assert.match(failedRun.stderr, /task-untagged-live is still running/i);
 
+  const slowRepo = makeTempDir();
   const slowBinDir = makeTempDir();
   installFakeCodex(slowBinDir, "slow-task");
+  initGitRepo(slowRepo);
+  fs.writeFileSync(path.join(slowRepo, "README.md"), "hello\n");
+  run("git", ["add", "README.md"], { cwd: slowRepo });
+  run("git", ["commit", "-m", "init"], { cwd: slowRepo });
+  const slowEnv = buildEnv(slowBinDir);
+  assert.equal(run("node", [SCRIPT, "setup", "--enable-review-gate", "--json"], { cwd: slowRepo, env: slowEnv }).status, 0);
+
   const timedOut = run("node", [STOP_HOOK], {
-    cwd: repo,
+    cwd: slowRepo,
     env: {
-      ...buildEnv(slowBinDir),
+      ...slowEnv,
       CODEX_COMPANION_STOP_HOOK_TIMEOUT_MS: "50"
     },
     input: JSON.stringify({
-      cwd: repo,
+      cwd: slowRepo,
       conversationId: "conv-timeout",
       terminationReason: "NO_TOOL_CALL",
       fullyIdle: true
@@ -2558,13 +2566,13 @@ test("stop hook fails open on Codex runtime errors and timeouts and warns about 
 
   // R2-M4: Stop hook timeout AFTER the gate job transitions to running must finalize it out of running.
   const timedOutAfterStart = run("node", [STOP_HOOK], {
-    cwd: repo,
+    cwd: slowRepo,
     env: {
-      ...buildEnv(slowBinDir),
+      ...slowEnv,
       CODEX_COMPANION_STOP_HOOK_TIMEOUT_MS: "1500"
     },
     input: JSON.stringify({
-      cwd: repo,
+      cwd: slowRepo,
       conversationId: "conv-timeout-cleanup",
       terminationReason: "NO_TOOL_CALL",
       fullyIdle: true
@@ -2574,7 +2582,7 @@ test("stop hook fails open on Codex runtime errors and timeouts and warns about 
   assert.deepEqual(JSON.parse(timedOutAfterStart.stdout), { decision: "allow" });
   assert.match(timedOutAfterStart.stderr, /timed out/i);
 
-  const gateJobsAfterTimeout = loadState(repo).jobs.filter((job) => job.jobClass === "stop-gate");
+  const gateJobsAfterTimeout = loadState(slowRepo).jobs.filter((job) => job.jobClass === "stop-gate");
   assert.equal(
     gateJobsAfterTimeout.some((job) => job.status === "running" || job.status === "queued"),
     false,
