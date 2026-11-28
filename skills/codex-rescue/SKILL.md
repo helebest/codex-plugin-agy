@@ -14,6 +14,7 @@ Delegate investigation, diagnosis, research, or fix requests to Codex through th
 - Derive `<plugin_root>` as the directory **two levels above** this skill's `SKILL.md` path shown in `<skills>`.
 - Always pass a **literal** `<plugin_root>` path in `run_command` and in the `codex-rescue` subagent prompt (no `$VAR`, no `$(...)`, no `&&`/`;` chaining).
 - Run `codex-companion.mjs` calls with `BypassSandbox: true`.
+- When `Conversation ID` is present in `<user_information>`, pass `--session-id "<Conversation ID>"` as a literal argument to `codex-companion.mjs` and include the literal `Conversation ID` in the `codex-rescue` subagent prompt.
 
 ## Argument Parsing & Resume Check
 

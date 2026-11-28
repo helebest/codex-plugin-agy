@@ -15,6 +15,7 @@ Fetch the stored final output for the latest or specified finished Codex job in 
 - Always pass a **literal** path in `run_command`: `node "<plugin_root>/scripts/codex-companion.mjs" result ...`.
 - **Never** use shell variables (`$VAR`, `${VAR}`), command substitutions (`$(...)`), or command chaining (`&&`, `;`).
 - Run with `BypassSandbox: true`, `WaitMsBeforeAsync: 5000`.
+- When `Conversation ID` is present in `<user_information>`, pass `--session-id "<Conversation ID>"` as a literal argument (never via shell variable expansion).
 
 ## Execution
 
@@ -28,7 +29,7 @@ node "<plugin_root>/scripts/codex-companion.mjs" result <optional job-id>
 
 - Present the full command output **verbatim**. Do NOT summarize or condense it.
 - Preserve every detail:
-  - Job ID, status, Codex session ID, and `codex resume <threadId>` command
+  - Job ID, status, Codex session ID, and `codex resume <threadId>` command when present (for persistent rescue tasks)
   - Complete result payload (verdict, summary, findings ordered by severity, details, touched files, next steps)
   - File paths and line numbers exactly as reported
   - Evidence boundaries (distinguishing observed facts from inferences or open questions)

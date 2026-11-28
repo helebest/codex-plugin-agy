@@ -21,12 +21,29 @@ function formatLineRange(finding) {
   return `:${finding.line_start}-${finding.line_end}`;
 }
 
-function validateReviewResultShape(data) {
+const REVIEW_TOP_LEVEL_KEYS = new Set(["verdict", "summary", "findings", "next_steps"]);
+const REVIEW_VERDICTS = new Set(["approve", "needs-attention"]);
+const REVIEW_SEVERITIES = new Set(["critical", "high", "medium", "low"]);
+const REVIEW_FINDING_KEYS = new Set([
+  "severity",
+  "title",
+  "body",
+  "file",
+  "line_start",
+  "line_end",
+  "confidence",
+  "recommendation"
+]);
+
+export function validateReviewResultSchema(data) {
   if (!data || typeof data !== "object" || Array.isArray(data)) {
     return "Expected a top-level JSON object.";
   }
   if (typeof data.verdict !== "string" || !data.verdict.trim()) {
     return "Missing string `verdict`.";
+  }
+  if (!REVIEW_VERDICTS.has(data.verdict)) {
+    return `Invalid \`verdict\` "${data.verdict}" (expected "approve" or "needs-attention").`;
   }
   if (typeof data.summary !== "string" || !data.summary.trim()) {
     return "Missing string `summary`.";
@@ -37,6 +54,56 @@ function validateReviewResultShape(data) {
   if (!Array.isArray(data.next_steps)) {
     return "Missing array `next_steps`.";
   }
+
+  for (const key of Object.keys(data)) {
+    if (!REVIEW_TOP_LEVEL_KEYS.has(key)) {
+      return `Unexpected top-level property \`${key}\`.`;
+    }
+  }
+
+  for (let index = 0; index < data.findings.length; index += 1) {
+    const finding = data.findings[index];
+    if (!finding || typeof finding !== "object" || Array.isArray(finding)) {
+      return `Finding #${index + 1} must be a JSON object.`;
+    }
+    for (const key of Object.keys(finding)) {
+      if (!REVIEW_FINDING_KEYS.has(key)) {
+        return `Finding #${index + 1} has unexpected property \`${key}\`.`;
+      }
+    }
+    if (typeof finding.severity !== "string" || !REVIEW_SEVERITIES.has(finding.severity)) {
+      return `Finding #${index + 1} has invalid \`severity\`.`;
+    }
+    if (typeof finding.title !== "string" || !finding.title.trim()) {
+      return `Finding #${index + 1} is missing non-empty string \`title\`.`;
+    }
+    if (typeof finding.body !== "string" || !finding.body.trim()) {
+      return `Finding #${index + 1} is missing non-empty string \`body\`.`;
+    }
+    if (typeof finding.file !== "string" || !finding.file.trim()) {
+      return `Finding #${index + 1} is missing non-empty string \`file\`.`;
+    }
+    if (!Number.isInteger(finding.line_start) || finding.line_start < 1) {
+      return `Finding #${index + 1} has invalid integer \`line_start\` (must be >= 1).`;
+    }
+    if (!Number.isInteger(finding.line_end) || finding.line_end < 1) {
+      return `Finding #${index + 1} has invalid integer \`line_end\` (must be >= 1).`;
+    }
+    if (typeof finding.confidence !== "number" || !Number.isFinite(finding.confidence) || finding.confidence < 0 || finding.confidence > 1) {
+      return `Finding #${index + 1} has invalid \`confidence\` (must be a number between 0 and 1).`;
+    }
+    if (typeof finding.recommendation !== "string") {
+      return `Finding #${index + 1} is missing string \`recommendation\`.`;
+    }
+  }
+
+  for (let index = 0; index < data.next_steps.length; index += 1) {
+    const step = data.next_steps[index];
+    if (typeof step !== "string" || !step.trim()) {
+      return `\`next_steps[${index}]\` must be a non-empty string.`;
+    }
+  }
+
   return null;
 }
 
@@ -99,11 +166,25 @@ function escapeMarkdownCell(value) {
     .trim();
 }
 
-function formatCodexResumeCommand(job) {
-  if (!job?.threadId) {
+function isResumableJob(job, storedJob = null) {
+  if (typeof storedJob?.resumable === "boolean") {
+    return storedJob.resumable;
+  }
+  if (typeof job?.resumable === "boolean") {
+    return job.resumable;
+  }
+  if (job?.kind === "stop-review-gate" || job?.title === "Codex Stop Gate Review") {
+    return false;
+  }
+  return job?.jobClass === "task";
+}
+
+function formatCodexResumeCommand(job, storedJob = null) {
+  const threadId = storedJob?.threadId ?? job?.threadId ?? null;
+  if (!threadId || !isResumableJob(job, storedJob)) {
     return null;
   }
-  return `codex resume ${job.threadId}`;
+  return `codex resume ${threadId}`;
 }
 
 function appendActiveJobsTable(lines, jobs) {
@@ -227,7 +308,7 @@ export function renderReviewResult(parsedResult, meta) {
     return `${lines.join("\n").trimEnd()}\n`;
   }
 
-  const validationError = validateReviewResultShape(parsedResult.parsed);
+  const validationError = validateReviewResultSchema(parsedResult.parsed);
   if (validationError) {
     const lines = [
       `# Codex ${meta.reviewLabel}`,
@@ -387,15 +468,24 @@ export function renderJobStatusReport(job) {
   return `${lines.join("\n").trimEnd()}\n`;
 }
 
+function formatSessionFooter(threadId, resumeCommand) {
+  if (!threadId) {
+    return "";
+  }
+  const lines = [`Codex session ID: ${threadId}`];
+  if (resumeCommand) {
+    lines.push(`Resume in Codex: ${resumeCommand}`);
+  }
+  return `\n${lines.join("\n")}\n`;
+}
+
 export function renderStoredJobResult(job, storedJob) {
   const threadId = storedJob?.threadId ?? job.threadId ?? null;
-  const resumeCommand = threadId ? `codex resume ${threadId}` : null;
+  const resumeCommand = formatCodexResumeCommand(job, storedJob);
+  const footer = formatSessionFooter(threadId, resumeCommand);
   if (isStructuredReviewStoredResult(storedJob) && storedJob?.rendered) {
     const output = storedJob.rendered.endsWith("\n") ? storedJob.rendered : `${storedJob.rendered}\n`;
-    if (!threadId) {
-      return output;
-    }
-    return `${output}\nCodex session ID: ${threadId}\nResume in Codex: ${resumeCommand}\n`;
+    return `${output}${footer}`;
   }
 
   const rawOutput =
@@ -404,18 +494,12 @@ export function renderStoredJobResult(job, storedJob) {
     "";
   if (rawOutput) {
     const output = rawOutput.endsWith("\n") ? rawOutput : `${rawOutput}\n`;
-    if (!threadId) {
-      return output;
-    }
-    return `${output}\nCodex session ID: ${threadId}\nResume in Codex: ${resumeCommand}\n`;
+    return `${output}${footer}`;
   }
 
   if (storedJob?.rendered) {
     const output = storedJob.rendered.endsWith("\n") ? storedJob.rendered : `${storedJob.rendered}\n`;
-    if (!threadId) {
-      return output;
-    }
-    return `${output}\nCodex session ID: ${threadId}\nResume in Codex: ${resumeCommand}\n`;
+    return `${output}${footer}`;
   }
 
   const lines = [
@@ -427,7 +511,9 @@ export function renderStoredJobResult(job, storedJob) {
 
   if (threadId) {
     lines.push(`Codex session ID: ${threadId}`);
-    lines.push(`Resume in Codex: ${resumeCommand}`);
+    if (resumeCommand) {
+      lines.push(`Resume in Codex: ${resumeCommand}`);
+    }
   }
 
   if (job.summary) {
@@ -445,11 +531,18 @@ export function renderStoredJobResult(job, storedJob) {
   return `${lines.join("\n").trimEnd()}\n`;
 }
 
-export function renderCancelReport(job) {
+export function renderCancelReport(job, options = {}) {
+  const heading =
+    options.alreadyFinished
+      ? `${job.id} had already finished with status \`${job.status}\`.`
+      : options.terminationConfirmed === false
+        ? `Requested cancellation for ${job.id}, but worker process termination could not be confirmed.`
+        : `Cancelled ${job.id}.`;
+
   const lines = [
     "# Codex Cancel",
     "",
-    `Cancelled ${job.id}.`,
+    heading,
     ""
   ];
 
@@ -458,6 +551,9 @@ export function renderCancelReport(job) {
   }
   if (job.summary) {
     lines.push(`- Summary: ${job.summary}`);
+  }
+  if (options.detail) {
+    lines.push(`- Detail: ${options.detail}`);
   }
   lines.push("- Check `/codex-status` for the updated queue.");
 

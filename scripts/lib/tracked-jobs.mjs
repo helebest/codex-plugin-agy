@@ -1,7 +1,13 @@
 import fs from "node:fs";
 import process from "node:process";
 
-import { readJobFile, resolveJobFile, resolveJobLogFile, upsertJob, writeJobFile } from "./state.mjs";
+import {
+  resolveJobFile,
+  resolveJobLogFile,
+  transitionJob,
+  upsertJob,
+  writeJobFile
+} from "./state.mjs";
 
 export const SESSION_ID_ENV = "CODEX_COMPANION_SESSION_ID";
 
@@ -38,19 +44,29 @@ export function appendLogLine(logFile, message) {
   if (!logFile || !normalized) {
     return;
   }
-  fs.appendFileSync(logFile, `[${nowIso()}] ${normalized}\n`, "utf8");
+  fs.appendFileSync(logFile, `[${nowIso()}] ${normalized}\n`, { encoding: "utf8", mode: 0o600 });
 }
 
 export function appendLogBlock(logFile, title, body) {
   if (!logFile || !body) {
     return;
   }
-  fs.appendFileSync(logFile, `\n[${nowIso()}] ${title}\n${String(body).trimEnd()}\n`, "utf8");
+  fs.appendFileSync(logFile, `\n[${nowIso()}] ${title}\n${String(body).trimEnd()}\n`, {
+    encoding: "utf8",
+    mode: 0o600
+  });
 }
 
 export function createJobLogFile(workspaceRoot, jobId, title) {
   const logFile = resolveJobLogFile(workspaceRoot, jobId);
-  fs.writeFileSync(logFile, "", "utf8");
+  fs.writeFileSync(logFile, "", { encoding: "utf8", mode: 0o600 });
+  if (process.platform !== "win32") {
+    try {
+      fs.chmodSync(logFile, 0o600);
+    } catch {
+      // Ignore chmod errors on virtual filesystems.
+    }
+  }
   if (title) {
     appendLogLine(logFile, `Starting ${title}.`);
   }
@@ -99,17 +115,18 @@ export function createJobProgressUpdater(workspaceRoot, jobId) {
       return;
     }
 
-    upsertJob(workspaceRoot, patch);
-
-    const jobFile = resolveJobFile(workspaceRoot, jobId);
-    if (!fs.existsSync(jobFile)) {
-      return;
-    }
-
-    const storedJob = readJobFile(jobFile);
-    writeJobFile(workspaceRoot, jobId, {
-      ...storedJob,
-      ...patch
+    transitionJob(workspaceRoot, jobId, {
+      allowedFromStatuses: ["queued", "running"],
+      patch,
+      mutateStoredJob(existingStored) {
+        if (!existingStored) {
+          return null;
+        }
+        return {
+          ...existingStored,
+          ...patch
+        };
+      }
     });
   };
 }
@@ -131,43 +148,28 @@ export function createProgressReporter({ stderr = false, logFile = null, onEvent
   };
 }
 
-function readStoredJobOrNull(workspaceRoot, jobId) {
-  const jobFile = resolveJobFile(workspaceRoot, jobId);
-  if (!fs.existsSync(jobFile)) {
-    return null;
-  }
-  return readJobFile(jobFile);
-}
-
 export async function runTrackedJob(job, runner, options = {}) {
+  const logFile = options.logFile ?? job.logFile ?? null;
   const runningRecord = {
     ...job,
     status: "running",
-    startedAt: nowIso(),
+    startedAt: job.startedAt ?? nowIso(),
     phase: "starting",
     pid: process.pid,
-    logFile: options.logFile ?? job.logFile ?? null
+    processIdentity: job.processIdentity ?? options.processIdentity ?? null,
+    logFile
   };
-  writeJobFile(job.workspaceRoot, job.id, runningRecord);
-  upsertJob(job.workspaceRoot, runningRecord);
+
+  if (!options.alreadyClaimed) {
+    writeJobFile(job.workspaceRoot, job.id, runningRecord);
+    upsertJob(job.workspaceRoot, runningRecord);
+  }
 
   try {
     const execution = await runner();
     const completionStatus = execution.exitStatus === 0 ? "completed" : "failed";
     const completedAt = nowIso();
-    writeJobFile(job.workspaceRoot, job.id, {
-      ...runningRecord,
-      status: completionStatus,
-      threadId: execution.threadId ?? null,
-      turnId: execution.turnId ?? null,
-      pid: null,
-      phase: completionStatus === "completed" ? "done" : "failed",
-      completedAt,
-      result: execution.payload,
-      rendered: execution.rendered
-    });
-    upsertJob(job.workspaceRoot, {
-      id: job.id,
+    const completionPatch = {
       status: completionStatus,
       threadId: execution.threadId ?? null,
       turnId: execution.turnId ?? null,
@@ -175,30 +177,60 @@ export async function runTrackedJob(job, runner, options = {}) {
       phase: completionStatus === "completed" ? "done" : "failed",
       pid: null,
       completedAt
+    };
+
+    const transition = transitionJob(job.workspaceRoot, job.id, {
+      allowedFromStatuses: ["queued", "running"],
+      patch: completionPatch,
+      mutateStoredJob(existingStored) {
+        const { request: _droppedRequest, ...base } = existingStored ?? runningRecord;
+        return {
+          ...base,
+          ...completionPatch,
+          result: execution.payload,
+          rendered: execution.rendered
+        };
+      }
     });
-    appendLogBlock(options.logFile ?? job.logFile ?? null, "Final output", execution.rendered);
-    return execution;
+
+    if (transition.transitioned) {
+      appendLogBlock(logFile, "Final output", execution.rendered);
+    } else if (transition.job?.status === "cancelled") {
+      appendLogLine(logFile, "Execution finished after cancellation; preserving cancelled state.");
+    }
+
+    return {
+      ...execution,
+      cancelled: transition.job?.status === "cancelled"
+    };
   } catch (error) {
     const errorMessage = error instanceof Error ? error.message : String(error);
-    const existing = readStoredJobOrNull(job.workspaceRoot, job.id) ?? runningRecord;
     const completedAt = nowIso();
-    writeJobFile(job.workspaceRoot, job.id, {
-      ...existing,
-      status: "failed",
-      phase: "failed",
-      errorMessage,
-      pid: null,
-      completedAt,
-      logFile: options.logFile ?? job.logFile ?? existing.logFile ?? null
-    });
-    upsertJob(job.workspaceRoot, {
-      id: job.id,
+    const failurePatch = {
       status: "failed",
       phase: "failed",
       pid: null,
       errorMessage,
       completedAt
+    };
+
+    const transition = transitionJob(job.workspaceRoot, job.id, {
+      allowedFromStatuses: ["queued", "running"],
+      patch: failurePatch,
+      mutateStoredJob(existingStored) {
+        const { request: _droppedRequest, ...base } = existingStored ?? runningRecord;
+        return {
+          ...base,
+          ...failurePatch,
+          logFile: logFile ?? base.logFile ?? null
+        };
+      }
     });
+
+    if (!transition.transitioned && transition.job?.status === "cancelled") {
+      appendLogLine(logFile, `Execution stopped after cancellation (${errorMessage}).`);
+    }
+
     throw error;
   }
 }

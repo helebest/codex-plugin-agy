@@ -1,6 +1,11 @@
 /**
+ * @typedef {import("./app-server-protocol").AppServerClient} AppServerClient
  * @typedef {import("./app-server-protocol").AppServerNotification} AppServerNotification
+ * @typedef {import("./app-server-protocol").ConfigReadResponse} ConfigReadResponse
+ * @typedef {import("./app-server-protocol").GetAccountResponse} GetAccountResponse
  * @typedef {import("./app-server-protocol").ReviewTarget} ReviewTarget
+ * @typedef {import("./app-server-protocol").SyntheticTurn} SyntheticTurn
+ * @typedef {import("./app-server-protocol").SyntheticTurnError} SyntheticTurnError
  * @typedef {import("./app-server-protocol").ThreadItem} ThreadItem
  * @typedef {import("./app-server-protocol").ThreadResumeParams} ThreadResumeParams
  * @typedef {import("./app-server-protocol").ThreadStartParams} ThreadStartParams
@@ -18,9 +23,16 @@
  *   completion: Promise<TurnCaptureState>,
  *   resolveCompletion: (state: TurnCaptureState) => void,
  *   rejectCompletion: (error: unknown) => void,
- *   finalTurn: Turn | null,
+ *   finalTurn: Turn | SyntheticTurn | null,
  *   completed: boolean,
+ *   inferredCompletion: boolean,
  *   finalAnswerSeen: boolean,
+ *   sawSubagentActivity: boolean,
+ *   probingTurnState: boolean,
+ *   isResumedThread: boolean,
+ *   inferredCompletionDelayMs: number,
+ *   inferredCompletionTimeoutMs: number,
+ *   inferredCompletionDeadline: number | null,
  *   pendingCollaborations: Set<string>,
  *   activeSubagentTurns: Set<string>,
  *   completionTimer: ReturnType<typeof setTimeout> | null,
@@ -41,6 +53,9 @@ import { binaryAvailable } from "./process.mjs";
 
 const SERVICE_NAME = "antigravity_codex_plugin";
 const TASK_THREAD_PREFIX = "Codex Companion Task";
+const DEFAULT_INFERRED_COMPLETION_TIMEOUT_MS = 15_000;
+const HISTORICAL_STOP_GATE_THREAD_PATTERN =
+  /run a stop-gate review of the previous antigravity turn|codex stop gate review|stop-gate review/i;
 const DEFAULT_CONTINUE_PROMPT =
   "Continue from the current thread state. Pick the next highest-value step and follow through until the task is resolved.";
 
@@ -300,6 +315,18 @@ function createTurnCaptureState(threadId, options = {}) {
     resolveCompletion = resolve;
     rejectCompletion = reject;
   });
+  // Attach a no-op rejection handler immediately so a transport exit before
+  // captureTurn awaits state.completion never emits an unhandledRejection.
+  completion.catch(() => {});
+
+  const configuredDelay = Number(options.inferredCompletionDelayMs);
+  const inferredCompletionDelayMs =
+    Number.isFinite(configuredDelay) && configuredDelay > 0 ? Math.floor(configuredDelay) : 800;
+  const configuredTimeout = Number(options.inferredCompletionTimeoutMs);
+  const inferredCompletionTimeoutMs =
+    Number.isFinite(configuredTimeout) && configuredTimeout > 0
+      ? Math.floor(configuredTimeout)
+      : DEFAULT_INFERRED_COMPLETION_TIMEOUT_MS;
 
   return {
     threadId,
@@ -314,7 +341,14 @@ function createTurnCaptureState(threadId, options = {}) {
     rejectCompletion,
     finalTurn: null,
     completed: false,
+    inferredCompletion: false,
     finalAnswerSeen: false,
+    sawSubagentActivity: false,
+    probingTurnState: false,
+    isResumedThread: Boolean(options.isResumedThread),
+    inferredCompletionDelayMs,
+    inferredCompletionTimeoutMs,
+    inferredCompletionDeadline: null,
     pendingCollaborations: new Set(),
     activeSubagentTurns: new Set(),
     completionTimer: null,
@@ -336,6 +370,44 @@ function clearCompletionTimer(state) {
   }
 }
 
+function resetQuietProbeDeadline(state) {
+  state.inferredCompletionDeadline = null;
+}
+
+function isStrictUnsupportedMethodError(error) {
+  return error?.rpcCode === -32601;
+}
+
+/**
+ * @param {string | null} turnId
+ * @param {string} message
+ * @returns {{ error: SyntheticTurnError, turn: SyntheticTurn }}
+ */
+function buildFailedTurn(turnId, message) {
+  /** @type {SyntheticTurnError} */
+  const error = {
+    message,
+    codexErrorInfo: null,
+    additionalDetails: null
+  };
+  /** @type {SyntheticTurn} */
+  const turn = {
+    id: turnId ?? "turn",
+    status: "failed",
+    items: [],
+    error,
+    startedAt: null,
+    completedAt: null,
+    durationMs: null
+  };
+  return { error, turn };
+}
+
+/**
+ * @param {TurnCaptureState} state
+ * @param {Turn | SyntheticTurn | null} [turn]
+ * @param {{ inferred?: boolean }} [options]
+ */
 function completeTurn(state, turn = null, options = {}) {
   if (state.completed) {
     return;
@@ -343,6 +415,7 @@ function completeTurn(state, turn = null, options = {}) {
 
   clearCompletionTimer(state);
   state.completed = true;
+  state.inferredCompletion = Boolean(options.inferred);
 
   if (turn) {
     state.finalTurn = turn;
@@ -352,7 +425,12 @@ function completeTurn(state, turn = null, options = {}) {
   } else if (!state.finalTurn) {
     state.finalTurn = {
       id: state.turnId ?? "inferred-turn",
-      status: "completed"
+      status: "completed",
+      items: [],
+      error: null,
+      startedAt: null,
+      completedAt: null,
+      durationMs: null
     };
   }
 
@@ -363,8 +441,122 @@ function completeTurn(state, turn = null, options = {}) {
   state.resolveCompletion(state);
 }
 
-function scheduleInferredCompletion(state) {
-  if (state.completed || state.finalTurn || !state.finalAnswerSeen) {
+/**
+ * @param {TurnCaptureState} state
+ * @param {AppServerClient | null | undefined} client
+ */
+async function verifyOrInferSubagentCompletion(state, client) {
+  if (
+    state.completed ||
+    state.finalTurn ||
+    !state.finalAnswerSeen ||
+    !state.sawSubagentActivity ||
+    state.error ||
+    state.probingTurnState
+  ) {
+    return;
+  }
+  if (state.pendingCollaborations.size > 0 || state.activeSubagentTurns.size > 0) {
+    return;
+  }
+  if (!client || client.closed || client.exitResolved) {
+    return;
+  }
+
+  state.probingTurnState = true;
+  let shouldReschedule = false;
+  let unconfirmedMessage = null;
+  try {
+    const readResponse = await client.request("thread/read", {
+      threadId: state.threadId,
+      includeTurns: true
+    });
+    if (!state.completed && !state.finalTurn) {
+      const turns = Array.isArray(readResponse?.thread?.turns) ? readResponse.thread.turns : [];
+      // Strictly match the current turnId only; never borrow a previous turn's terminal status.
+      const matchingTurn = state.turnId
+        ? turns.find((candidate) => candidate?.id === state.turnId) ?? null
+        : null;
+
+      if (matchingTurn) {
+        if (matchingTurn.status && matchingTurn.status !== "inProgress") {
+          if (matchingTurn.error && !state.error) {
+            state.error = matchingTurn.error;
+          }
+          completeTurn(state, matchingTurn);
+        } else {
+          shouldReschedule = true;
+        }
+      } else {
+        const threadStatusType = readResponse?.thread?.status?.type ?? null;
+        if (threadStatusType === "systemError") {
+          const failure = buildFailedTurn(state.turnId, "Codex thread entered systemError state.");
+          if (!state.error) {
+            state.error = failure.error;
+          }
+          completeTurn(state, failure.turn);
+        } else {
+          // Do not synthesize completion when matchingTurn is missing (even if thread is idle/notLoaded).
+          shouldReschedule = true;
+        }
+      }
+    }
+  } catch (error) {
+    if (!state.completed && !state.finalTurn) {
+      if (isStrictUnsupportedMethodError(error)) {
+        if (!state.isResumedThread) {
+          completeTurn(state, null, { inferred: true });
+        } else {
+          unconfirmedMessage =
+            "Codex turn completion could not be confirmed on resumed thread because thread/read is unsupported.";
+        }
+      } else if (!client.closed && !client.exitResolved) {
+        shouldReschedule = true;
+      }
+    }
+  } finally {
+    state.probingTurnState = false;
+  }
+
+  if (state.completed || state.finalTurn || state.error) {
+    return;
+  }
+
+  if (unconfirmedMessage) {
+    const failure = buildFailedTurn(state.turnId, unconfirmedMessage);
+    state.error = failure.error;
+    completeTurn(state, failure.turn);
+    return;
+  }
+
+  if (shouldReschedule) {
+    if (state.inferredCompletionDeadline !== null && Date.now() >= state.inferredCompletionDeadline) {
+      const failure = buildFailedTurn(
+        state.turnId,
+        "Codex turn completion could not be confirmed before the probe deadline expired."
+      );
+      state.error = failure.error;
+      completeTurn(state, failure.turn);
+      return;
+    }
+    scheduleInferredCompletion(state, client);
+  }
+}
+
+/**
+ * @param {TurnCaptureState} state
+ * @param {AppServerClient | null | undefined} [client]
+ */
+function scheduleInferredCompletion(state, client = null) {
+  // Never infer completion for ordinary single-thread turns or after an error notification.
+  if (
+    state.completed ||
+    state.finalTurn ||
+    !state.finalAnswerSeen ||
+    !state.sawSubagentActivity ||
+    state.error ||
+    state.probingTurnState
+  ) {
     return;
   }
 
@@ -372,17 +564,29 @@ function scheduleInferredCompletion(state) {
     return;
   }
 
+  if (state.inferredCompletionDeadline === null) {
+    state.inferredCompletionDeadline = Date.now() + state.inferredCompletionTimeoutMs;
+  }
+
   clearCompletionTimer(state);
+  const remainingMs = state.inferredCompletionDeadline - Date.now();
+  const delayMs = remainingMs <= 0 ? 1 : Math.min(state.inferredCompletionDelayMs, remainingMs);
   state.completionTimer = setTimeout(() => {
     state.completionTimer = null;
-    if (state.completed || state.finalTurn || !state.finalAnswerSeen) {
+    if (
+      state.completed ||
+      state.finalTurn ||
+      !state.finalAnswerSeen ||
+      !state.sawSubagentActivity ||
+      state.error
+    ) {
       return;
     }
     if (state.pendingCollaborations.size > 0 || state.activeSubagentTurns.size > 0) {
       return;
     }
-    completeTurn(state, null, { inferred: true });
-  }, 250);
+    void verifyOrInferSubagentCompletion(state, client);
+  }, delayMs);
   state.completionTimer.unref?.();
 }
 
@@ -396,14 +600,16 @@ function belongsToTurn(state, message) {
   return trackedTurnId === null || messageTurnId === null || messageTurnId === trackedTurnId;
 }
 
-function recordItem(state, item, lifecycle, threadId = null) {
+function recordItem(state, item, lifecycle, threadId = null, client = null) {
   if (item.type === "collabAgentToolCall") {
+    state.sawSubagentActivity = true;
     if (!threadId || threadId === state.threadId) {
       if (lifecycle === "started" || item.status === "inProgress") {
+        clearCompletionTimer(state);
         state.pendingCollaborations.add(item.id);
       } else if (lifecycle === "completed") {
         state.pendingCollaborations.delete(item.id);
-        scheduleInferredCompletion(state);
+        scheduleInferredCompletion(state, client);
       }
     }
     for (const receiverThreadId of item.receiverThreadIds ?? []) {
@@ -422,7 +628,7 @@ function recordItem(state, item, lifecycle, threadId = null) {
         state.lastAgentMessage = item.text;
         if (lifecycle === "completed" && item.phase === "final_answer") {
           state.finalAnswerSeen = true;
-          scheduleInferredCompletion(state);
+          scheduleInferredCompletion(state, client);
         }
       }
       if (lifecycle === "completed") {
@@ -480,7 +686,7 @@ function recordItem(state, item, lifecycle, threadId = null) {
   }
 }
 
-function applyTurnNotification(state, message) {
+function applyTurnNotification(state, message, client = null) {
   switch (message.method) {
     case "thread/started":
       registerThread(state, message.params.thread.id, {
@@ -496,9 +702,12 @@ function applyTurnNotification(state, message) {
       });
       break;
     case "turn/started":
+      resetQuietProbeDeadline(state);
       registerThread(state, message.params.threadId);
       state.threadTurnIds.set(message.params.threadId, message.params.turn.id);
       if ((message.params.threadId ?? null) !== state.threadId) {
+        state.sawSubagentActivity = true;
+        clearCompletionTimer(state);
         state.activeSubagentTurns.add(message.params.threadId);
       }
       emitProgress(
@@ -514,27 +723,33 @@ function applyTurnNotification(state, message) {
       );
       break;
     case "item/started":
-      recordItem(state, message.params.item, "started", message.params.threadId ?? null);
+      resetQuietProbeDeadline(state);
+      recordItem(state, message.params.item, "started", message.params.threadId ?? null, client);
       {
         const update = describeStartedItem(state, message.params.item);
         emitProgress(state.onProgress, update?.message, update?.phase ?? null);
       }
       break;
     case "item/completed":
-      recordItem(state, message.params.item, "completed", message.params.threadId ?? null);
+      resetQuietProbeDeadline(state);
+      recordItem(state, message.params.item, "completed", message.params.threadId ?? null, client);
       {
         const update = describeCompletedItem(state, message.params.item);
         emitProgress(state.onProgress, update?.message, update?.phase ?? null);
       }
       break;
     case "error":
+      clearCompletionTimer(state);
+      resetQuietProbeDeadline(state);
       state.error = message.params.error;
       emitProgress(state.onProgress, `Codex error: ${message.params.error.message}`, "failed");
       break;
     case "turn/completed":
       if ((message.params.threadId ?? null) !== state.threadId) {
+        state.sawSubagentActivity = true;
         state.activeSubagentTurns.delete(message.params.threadId);
-        scheduleInferredCompletion(state);
+        resetQuietProbeDeadline(state);
+        scheduleInferredCompletion(state, client);
         break;
       }
       emitProgress(
@@ -542,6 +757,9 @@ function applyTurnNotification(state, message) {
         `Turn ${message.params.turn.status === "completed" ? "completed" : message.params.turn.status}.`,
         "finalizing"
       );
+      if (message.params.turn.error && !state.error) {
+        state.error = message.params.turn.error;
+      }
       completeTurn(state, message.params.turn);
       break;
     default:
@@ -549,9 +767,28 @@ function applyTurnNotification(state, message) {
   }
 }
 
-async function captureTurn(client, threadId, startRequest, options = {}) {
+/**
+ * @param {AppServerClient} client
+ * @param {string} threadId
+ * @param {() => Promise<any>} startRequest
+ * @param {{ onProgress?: ProgressReporter | null, onResponse?: (response: any, state: TurnCaptureState) => void, inferredCompletionDelayMs?: number, inferredCompletionTimeoutMs?: number, isResumedThread?: boolean }} [options]
+ */
+export async function captureTurn(client, threadId, startRequest, options = {}) {
   const state = createTurnCaptureState(threadId, options);
   const previousHandler = client.notificationHandler;
+
+  const failOnTransportExit = (disconnectError) => {
+    if (state.completed) {
+      return;
+    }
+    clearCompletionTimer(state);
+    state.completed = true;
+    state.rejectCompletion(
+      disconnectError ?? new Error("codex app-server connection closed before turn completed.")
+    );
+  };
+
+  const unsubscribeExit = client.onExit ? client.onExit(failOnTransportExit) : null;
 
   client.setNotificationHandler((message) => {
     if (!state.turnId) {
@@ -560,18 +797,18 @@ async function captureTurn(client, threadId, startRequest, options = {}) {
     }
 
     if (message.method === "thread/started" || message.method === "thread/name/updated") {
-      applyTurnNotification(state, message);
+      applyTurnNotification(state, message, client);
       return;
     }
 
     if (!belongsToTurn(state, message)) {
-        if (previousHandler) {
-          previousHandler(message);
-        }
-        return;
+      if (previousHandler) {
+        previousHandler(message);
+      }
+      return;
     }
 
-    applyTurnNotification(state, message);
+    applyTurnNotification(state, message, client);
   });
 
   try {
@@ -583,7 +820,7 @@ async function captureTurn(client, threadId, startRequest, options = {}) {
     }
     for (const message of state.bufferedNotifications) {
       if (belongsToTurn(state, message)) {
-        applyTurnNotification(state, message);
+        applyTurnNotification(state, message, client);
       } else {
         if (previousHandler) {
           previousHandler(message);
@@ -596,22 +833,36 @@ async function captureTurn(client, threadId, startRequest, options = {}) {
       completeTurn(state, response.turn);
     }
 
+    if (!state.completed && client.exitResolved) {
+      failOnTransportExit(client.exitError);
+    }
+
     return await state.completion;
   } finally {
+    unsubscribeExit?.();
     clearCompletionTimer(state);
     client.setNotificationHandler(previousHandler ?? null);
   }
 }
 
-async function withAppServer(cwd, fn) {
+/**
+ * @template T
+ * @param {string} cwd
+ * @param {(client: AppServerClient) => Promise<T>} fn
+ * @param {{ env?: NodeJS.ProcessEnv }} [options]
+ * @returns {Promise<T>}
+ */
+async function withAppServer(cwd, fn, options = {}) {
   let client = null;
+  const connectOptions = options.env ? { env: options.env } : {};
   try {
-    client = await CodexAppServerClient.connect(cwd);
+    client = await CodexAppServerClient.connect(cwd, connectOptions);
     const result = await fn(client);
     await client.close();
     return result;
   } catch (error) {
-    const brokerRequested = client?.transport === "broker" || Boolean(process.env[BROKER_ENDPOINT_ENV]);
+    const env = options.env ?? process.env;
+    const brokerRequested = client?.transport === "broker" || Boolean(env?.[BROKER_ENDPOINT_ENV]);
     const shouldRetryDirect =
       (client?.transport === "broker" && error?.rpcCode === BROKER_BUSY_RPC_CODE) ||
       (brokerRequested && (error?.code === "ENOENT" || error?.code === "ECONNREFUSED"));
@@ -625,7 +876,7 @@ async function withAppServer(cwd, fn) {
       throw error;
     }
 
-    const directClient = await CodexAppServerClient.connect(cwd, { disableBroker: true });
+    const directClient = await CodexAppServerClient.connect(cwd, { ...connectOptions, disableBroker: true });
     try {
       return await fn(directClient);
     } finally {
@@ -634,6 +885,10 @@ async function withAppServer(cwd, fn) {
   }
 }
 
+/**
+ * @param {AppServerClient} client
+ * @param {string} cwd
+ */
 async function startThread(client, cwd, options = {}) {
   const response = await client.request("thread/start", buildThreadParams(cwd, options));
   const threadId = response.thread.id;
@@ -652,6 +907,11 @@ async function startThread(client, cwd, options = {}) {
   return response;
 }
 
+/**
+ * @param {AppServerClient} client
+ * @param {string} threadId
+ * @param {string} cwd
+ */
 async function resumeThread(client, threadId, cwd, options = {}) {
   return client.request("thread/resume", buildResumeParams(threadId, cwd, options));
 }
@@ -719,6 +979,10 @@ function resolveProviderConfig(configResponse) {
   };
 }
 
+/**
+ * @param {GetAccountResponse} accountResponse
+ * @param {ConfigReadResponse} configResponse
+ */
 function buildAppServerAuthStatus(accountResponse, configResponse) {
   const account = accountResponse?.account ?? null;
   const requiresOpenaiAuth =
@@ -770,6 +1034,10 @@ function buildAppServerAuthStatus(accountResponse, configResponse) {
   });
 }
 
+/**
+ * @param {AppServerClient} client
+ * @param {string} cwd
+ */
 async function getCodexAuthStatusFromClient(client, cwd) {
   try {
     const accountResponse = await client.request("account/read", { refreshToken: false });
@@ -788,13 +1056,29 @@ async function getCodexAuthStatusFromClient(client, cwd) {
   }
 }
 
-export function getCodexAvailability(cwd) {
-  const versionStatus = binaryAvailable("codex", ["--version"], { cwd });
+export function getCodexAvailability(cwd, options = {}) {
+  const baseSpawnOptions = options.env ? { cwd, env: options.env } : { cwd };
+  const totalTimeoutMs =
+    Number.isFinite(options.timeout) && options.timeout > 0 ? Math.floor(options.timeout) : null;
+  const deadlineMs = totalTimeoutMs === null ? null : Date.now() + totalTimeoutMs;
+
+  const firstSpawnOptions =
+    deadlineMs === null ? baseSpawnOptions : { ...baseSpawnOptions, timeout: Math.max(1, deadlineMs - Date.now()) };
+  const versionStatus = binaryAvailable("codex", ["--version"], firstSpawnOptions);
   if (!versionStatus.available) {
     return versionStatus;
   }
 
-  const appServerStatus = binaryAvailable("codex", ["app-server", "--help"], { cwd });
+  if (deadlineMs !== null && Date.now() >= deadlineMs) {
+    return {
+      available: false,
+      detail: `${versionStatus.detail}; advanced runtime probe timed out`
+    };
+  }
+
+  const secondSpawnOptions =
+    deadlineMs === null ? baseSpawnOptions : { ...baseSpawnOptions, timeout: Math.max(1, deadlineMs - Date.now()) };
+  const appServerStatus = binaryAvailable("codex", ["app-server", "--help"], secondSpawnOptions);
   if (!appServerStatus.available) {
     return {
       available: false,
@@ -809,7 +1093,7 @@ export function getCodexAvailability(cwd) {
 }
 
 export function getSessionRuntimeStatus(env = process.env, cwd = process.cwd()) {
-  const endpoint = env?.[BROKER_ENDPOINT_ENV] ?? loadBrokerSession(cwd)?.endpoint ?? null;
+  const endpoint = env?.[BROKER_ENDPOINT_ENV] ?? loadBrokerSession(cwd, { env })?.endpoint ?? null;
   if (endpoint) {
     return {
       mode: "shared",
@@ -828,7 +1112,7 @@ export function getSessionRuntimeStatus(env = process.env, cwd = process.cwd()) 
 }
 
 export async function getCodexAuthStatus(cwd, options = {}) {
-  const availability = getCodexAvailability(cwd);
+  const availability = getCodexAvailability(cwd, { env: options.env });
   if (!availability.available) {
     return {
       available: false,
@@ -862,7 +1146,7 @@ export async function getCodexAuthStatus(cwd, options = {}) {
   }
 }
 
-export async function interruptAppServerTurn(cwd, { threadId, turnId }) {
+export async function interruptAppServerTurn(cwd, { threadId, turnId, env = undefined }) {
   if (!threadId || !turnId) {
     return {
       attempted: false,
@@ -872,7 +1156,7 @@ export async function interruptAppServerTurn(cwd, { threadId, turnId }) {
     };
   }
 
-  const availability = getCodexAvailability(cwd);
+  const availability = getCodexAvailability(cwd, { env });
   if (!availability.available) {
     return {
       attempted: false,
@@ -884,7 +1168,7 @@ export async function interruptAppServerTurn(cwd, { threadId, turnId }) {
 
   let client = null;
   try {
-    client = await CodexAppServerClient.connect(cwd, { reuseExistingBroker: true });
+    client = await CodexAppServerClient.connect(cwd, { env, reuseExistingBroker: true });
     await client.request("turn/interrupt", { threadId, turnId });
     return {
       attempted: true,
@@ -905,7 +1189,7 @@ export async function interruptAppServerTurn(cwd, { threadId, turnId }) {
 }
 
 export async function runAppServerReview(cwd, options = {}) {
-  const availability = getCodexAvailability(cwd);
+  const availability = getCodexAvailability(cwd, { env: options.env });
   if (!availability.available) {
     throw new Error("Codex CLI is not installed or is missing required runtime support. Install it with `npm install -g @openai/codex`, then rerun `/codex-setup`.");
   }
@@ -951,23 +1235,27 @@ export async function runAppServerReview(cwd, options = {}) {
       threadId: turnState.threadId,
       sourceThreadId,
       turnId: turnState.turnId,
+      ephemeral: true,
+      resumable: false,
       reviewText: turnState.reviewText,
       reasoningSummary: turnState.reasoningSummary,
       turn: turnState.finalTurn,
       error: turnState.error,
       stderr: cleanCodexStderr(client.stderr)
     };
-  });
+  }, { env: options.env });
 }
 
 export async function runAppServerTurn(cwd, options = {}) {
-  const availability = getCodexAvailability(cwd);
+  const availability = getCodexAvailability(cwd, { env: options.env });
   if (!availability.available) {
     throw new Error("Codex CLI is not installed or is missing required runtime support. Install it with `npm install -g @openai/codex`, then rerun `/codex-setup`.");
   }
 
   return withAppServer(cwd, async (client) => {
     let threadId;
+    const resumable = Boolean(options.resumeThreadId || options.persistThread);
+    const ephemeral = !resumable;
 
     if (options.resumeThreadId) {
       emitProgress(options.onProgress, `Resuming thread ${options.resumeThreadId}.`, "starting");
@@ -982,7 +1270,7 @@ export async function runAppServerTurn(cwd, options = {}) {
       const response = await startThread(client, cwd, {
         model: options.model,
         sandbox: options.sandbox,
-        ephemeral: options.persistThread ? false : true,
+        ephemeral,
         threadName: options.persistThread ? options.threadName : options.threadName ?? null
       });
       threadId = response.thread.id;
@@ -1008,13 +1296,18 @@ export async function runAppServerTurn(cwd, options = {}) {
           effort: options.effort ?? null,
           outputSchema: options.outputSchema ?? null
         }),
-      { onProgress: options.onProgress }
+      {
+        onProgress: options.onProgress,
+        isResumedThread: Boolean(options.resumeThreadId)
+      }
     );
 
     return {
       status: buildResultStatus(turnState),
       threadId,
       turnId: turnState.turnId,
+      ephemeral,
+      resumable,
       finalMessage: turnState.lastAgentMessage,
       reasoningSummary: turnState.reasoningSummary,
       turn: turnState.finalTurn,
@@ -1024,11 +1317,16 @@ export async function runAppServerTurn(cwd, options = {}) {
       touchedFiles: collectTouchedFiles(turnState.fileChanges),
       commandExecutions: turnState.commandExecutions
     };
-  });
+  }, { env: options.env });
 }
 
-export async function findLatestTaskThread(cwd) {
-  const availability = getCodexAvailability(cwd);
+function isHistoricalStopGateThread(thread) {
+  const haystack = `${thread?.name ?? ""}\n${thread?.preview ?? ""}`;
+  return HISTORICAL_STOP_GATE_THREAD_PATTERN.test(haystack);
+}
+
+export async function findLatestTaskThread(cwd, options = {}) {
+  const availability = getCodexAvailability(cwd, { env: options.env });
   if (!availability.available) {
     throw new Error("Codex CLI is not installed or is missing required runtime support. Install it with `npm install -g @openai/codex`, then rerun `/codex-setup`.");
   }
@@ -1043,10 +1341,14 @@ export async function findLatestTaskThread(cwd) {
     });
 
     return (
-      response.data.find((thread) => typeof thread.name === "string" && thread.name.startsWith(TASK_THREAD_PREFIX)) ??
-      null
+      response.data.find(
+        (thread) =>
+          typeof thread.name === "string" &&
+          thread.name.startsWith(TASK_THREAD_PREFIX) &&
+          !isHistoricalStopGateThread(thread)
+      ) ?? null
     );
-  });
+  }, { env: options.env });
 }
 
 export function buildPersistentTaskThreadName(prompt) {

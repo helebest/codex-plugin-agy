@@ -28,6 +28,9 @@ function getJobTypeLabel(job) {
   if (typeof job.kindLabel === "string" && job.kindLabel) {
     return job.kindLabel;
   }
+  if (job.kind === "stop-review-gate") {
+    return "stop-gate";
+  }
   if (job.kind === "adversarial-review") {
     return "adversarial-review";
   }
@@ -255,24 +258,25 @@ export function buildSingleJobSnapshot(cwd, reference, options = {}) {
 
 export function resolveResultJob(cwd, reference, options = {}) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
-  const jobs = sortJobsNewestFirst(reference ? listJobs(workspaceRoot) : filterJobsForCurrentSession(listJobs(workspaceRoot), options));
-  const selected = matchJobReference(
-    jobs,
-    reference,
-    (job) => job.status === "completed" || job.status === "failed" || job.status === "cancelled"
-  );
+  const allJobs = sortJobsNewestFirst(listJobs(workspaceRoot));
 
+  if (reference) {
+    const matched = matchJobReference(allJobs, reference);
+    if (matched.status === "queued" || matched.status === "running") {
+      throw new Error(`Job ${matched.id} is still ${matched.status}. Check /codex-status and try again once it finishes.`);
+    }
+    return { workspaceRoot, job: matched };
+  }
+
+  const jobs = filterJobsForCurrentSession(allJobs, options);
+  const selected = jobs.find((job) => job.status === "completed" || job.status === "failed" || job.status === "cancelled");
   if (selected) {
     return { workspaceRoot, job: selected };
   }
 
-  const active = matchJobReference(jobs, reference, (job) => job.status === "queued" || job.status === "running");
+  const active = jobs.find((job) => job.status === "queued" || job.status === "running");
   if (active) {
     throw new Error(`Job ${active.id} is still ${active.status}. Check /codex-status and try again once it finishes.`);
-  }
-
-  if (reference) {
-    throw new Error(`No finished job found for "${reference}". Run /codex-status to inspect active jobs.`);
   }
 
   throw new Error("No finished Codex jobs found for this repository yet.");

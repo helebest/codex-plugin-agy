@@ -7,10 +7,10 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
-import { initGitRepo, makeTempDir, run } from "./helpers.mjs";
+import { initGitRepo, makeTempDir, run, writeExecutable } from "./helpers.mjs";
 import { createBrokerEndpoint, parseBrokerEndpoint } from "../scripts/lib/broker-endpoint.mjs";
 import { loadBrokerSession, saveBrokerSession, sendBrokerShutdown, waitForBrokerEndpoint } from "../scripts/lib/broker-lifecycle.mjs";
-import { resolveStateDir } from "../scripts/lib/state.mjs";
+import { loadState, resolveStateDir, transitionJob, updateState, upsertJob } from "../scripts/lib/state.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const SCRIPT = path.join(ROOT, "scripts", "codex-companion.mjs");
@@ -733,7 +733,7 @@ test("task can finish after subagent work even if the parent turn/completed even
   assert.equal(result.stdout, "Handled the requested task.\nTask prompt accepted.\n");
 });
 
-test("task using the shared broker still completes when Codex spawns subagents", () => {
+test("task using the shared broker still completes when Codex spawns subagents", async () => {
   const repo = makeTempDir();
   const binDir = makeTempDir();
   installFakeCodex(binDir, "with-subagent");
@@ -753,9 +753,8 @@ test("task using the shared broker still completes when Codex spawns subagents",
   });
   assert.equal(review.status, 0, review.stderr);
 
-  if (!loadBrokerSession(repo)) {
-    return;
-  }
+  const brokerSession = loadBrokerSession(repo);
+  assert.ok(brokerSession, "Expected shared broker session to be active.");
 
   const result = run("node", [SCRIPT, "task", "challenge the current design"], {
     cwd: repo,
@@ -764,6 +763,7 @@ test("task using the shared broker still completes when Codex spawns subagents",
 
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, "Handled the requested task.\nTask prompt accepted.\n");
+  await sendBrokerShutdown(brokerSession.endpoint);
 });
 
 test("task --background enqueues a detached worker and exposes per-job status", async () => {
@@ -812,6 +812,8 @@ test("task --background enqueues a detached worker and exposes per-job status", 
 
   assert.equal(resultPayload.job.id, launchPayload.jobId);
   assert.equal(resultPayload.job.status, "completed");
+  assert.equal(Object.prototype.hasOwnProperty.call(resultPayload.job, "request"), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(resultPayload.storedJob, "request"), false);
   assert.match(resultPayload.storedJob.rendered, /Handled the requested task/);
 });
 
@@ -1046,12 +1048,11 @@ test("status shows phases, hints, and the latest finished job", () => {
   assert.match(result.stdout, /Session runtime: direct startup/);
   assert.match(result.stdout, /Phase: reviewing/);
   assert.match(result.stdout, /Codex session ID: thr_1/);
-  assert.match(result.stdout, /Resume in Codex: codex resume thr_1/);
+  assert.doesNotMatch(result.stdout, /Resume in Codex:/);
   assert.match(result.stdout, /Thread ready \(thr_1\)\./);
   assert.match(result.stdout, /Reviewer started: current changes/);
   assert.match(result.stdout, /Duration: 1m 5s/);
   assert.match(result.stdout, /Codex session ID: thr_done/);
-  assert.match(result.stdout, /Resume in Codex: codex resume thr_done/);
 });
 
 test("status without a job id only shows jobs from the current Antigravity session", () => {
@@ -1305,7 +1306,7 @@ test("result returns the stored output for the latest finished job by default", 
   assert.equal(result.status, 0, result.stderr);
   assert.equal(
     result.stdout,
-    "Reviewed uncommitted changes.\nNo material issues found.\n\nCodex session ID: thr_review_finished\nResume in Codex: codex resume thr_review_finished\n"
+    "Reviewed uncommitted changes.\nNo material issues found.\n\nCodex session ID: thr_review_finished\n"
   );
 });
 
@@ -1403,7 +1404,7 @@ test("result without a job id prefers the latest finished job from the current A
   assert.equal(result.status, 0, result.stderr);
   assert.equal(
     result.stdout,
-    "Current session output.\n\nCodex session ID: thr_current\nResume in Codex: codex resume thr_current\n"
+    "Current session output.\n\nCodex session ID: thr_current\n"
   );
 });
 
@@ -1439,11 +1440,15 @@ test("cancel stops an active background job and marks it cancelled", async (t) =
   const jobsDir = path.join(stateDir, "jobs");
   fs.mkdirSync(jobsDir, { recursive: true });
 
-  const sleeper = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
-    cwd: workspace,
-    detached: true,
-    stdio: "ignore"
-  });
+  const sleeper = spawn(
+    process.execPath,
+    ["-e", "setInterval(() => {}, 1000)", "--", "codex-companion.mjs", "task-worker", "--job-id", "task-live"],
+    {
+      cwd: workspace,
+      detached: true,
+      stdio: "ignore"
+    }
+  );
   sleeper.unref();
 
   t.after(() => {
@@ -1458,6 +1463,15 @@ test("cancel stops an active background job and marks it cancelled", async (t) =
     }
   });
 
+  const processIdentity = {
+    script: "codex-companion.mjs",
+    subcommand: "task-worker",
+    jobId: "task-live",
+    mode: "worker",
+    processName: path.basename(process.execPath).replace(/\.exe$/i, ""),
+    processStartTimeMs: Date.now()
+  };
+
   const logFile = path.join(jobsDir, "task-live.log");
   const jobFile = path.join(jobsDir, "task-live.json");
   fs.writeFileSync(logFile, "[2026-03-18T15:30:00.000Z] Starting Codex Task.\n", "utf8");
@@ -1468,6 +1482,7 @@ test("cancel stops an active background job and marks it cancelled", async (t) =
         id: "task-live",
         status: "running",
         title: "Codex Task",
+        processIdentity,
         logFile
       },
       null,
@@ -1489,6 +1504,7 @@ test("cancel stops an active background job and marks it cancelled", async (t) =
             jobClass: "task",
             summary: "Investigate flaky test",
             pid: sleeper.pid,
+            processIdentity,
             logFile,
             createdAt: "2026-03-18T15:30:00.000Z",
             startedAt: "2026-03-18T15:30:01.000Z",
@@ -1507,7 +1523,10 @@ test("cancel stops an active background job and marks it cancelled", async (t) =
   });
 
   assert.equal(cancelResult.status, 0, cancelResult.stderr);
-  assert.equal(JSON.parse(cancelResult.stdout).status, "cancelled");
+  const cancelPayload = JSON.parse(cancelResult.stdout);
+  assert.equal(cancelPayload.status, "cancelled");
+  assert.equal(cancelPayload.terminationConfirmed, true);
+  assert.equal(cancelPayload.processTerminated, true);
 
   await waitFor(() => {
     try {
@@ -1526,6 +1545,51 @@ test("cancel stops an active background job and marks it cancelled", async (t) =
   const stored = JSON.parse(fs.readFileSync(jobFile, "utf8"));
   assert.equal(stored.status, "cancelled");
   assert.match(fs.readFileSync(logFile, "utf8"), /Cancelled by user/);
+});
+
+test("cancel refuses to kill a live process when processIdentity is missing (verified: null)", async (t) => {
+  const workspace = makeTempDir();
+  const stateDir = resolveStateDir(workspace);
+  const jobsDir = path.join(stateDir, "jobs");
+  fs.mkdirSync(jobsDir, { recursive: true });
+
+  const sleeper = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+    cwd: workspace,
+    stdio: "ignore"
+  });
+  t.after(() => {
+    try {
+      sleeper.kill("SIGTERM");
+    } catch {
+      // Ignore already exited.
+    }
+  });
+
+  const logFile = path.join(jobsDir, "task-legacy-noid.log");
+  fs.writeFileSync(logFile, "", "utf8");
+  upsertJob(workspace, {
+    id: "task-legacy-noid",
+    status: "running",
+    title: "Codex Task",
+    jobClass: "task",
+    pid: sleeper.pid,
+    logFile
+  });
+
+  const cancel = run("node", [SCRIPT, "cancel", "task-legacy-noid", "--json"], { cwd: workspace });
+  assert.equal(cancel.status, 1);
+  const payload = JSON.parse(cancel.stdout);
+  assert.equal(payload.cancelRequested, true);
+  assert.equal(payload.terminationConfirmed, false);
+  assert.equal(payload.processTerminated, false);
+  assert.match(payload.detail, /could not be verified/i);
+
+  // Process must NOT have been killed.
+  assert.doesNotThrow(() => process.kill(sleeper.pid, 0));
+
+  const persisted = loadState(workspace).jobs.find((job) => job.id === "task-legacy-noid");
+  assert.equal(persisted.status, "running");
+  assert.ok(persisted.cancelRequestedAt);
 });
 
 test("cancel without a job id ignores active jobs from other Antigravity sessions", () => {
@@ -1886,10 +1950,11 @@ test("stop hook transcript extraction stops at USER_INPUT / USER_EXPLICIT turn b
   assert.doesNotMatch(fakeState.lastTurnStart.prompt, /Previous Antigravity response:/);
 });
 
-test("stop hook emits valid allow JSON and exits 0 on empty, malformed, or non-object stdin", () => {
+test("stop hook emits valid allow JSON and never spawns Codex on empty, malformed, or missing terminationReason", () => {
   const repo = makeTempDir();
   const binDir = makeTempDir();
-  installFakeCodex(binDir, "adversarial-clean");
+  const fakeStatePath = path.join(binDir, "fake-codex-state.json");
+  installFakeCodex(binDir);
   initGitRepo(repo);
   fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
   run("git", ["add", "README.md"], { cwd: repo });
@@ -1900,8 +1965,21 @@ test("stop hook emits valid allow JSON and exits 0 on empty, malformed, or non-o
     env: buildEnv(binDir)
   });
   assert.equal(setup.status, 0, setup.stderr);
+  if (fs.existsSync(fakeStatePath)) {
+    fs.unlinkSync(fakeStatePath);
+  }
 
-  for (const badInput of ["", "{bad-json", "null", "[]"]) {
+  for (const badInput of [
+    "",
+    "{bad-json",
+    "null",
+    "[]",
+    JSON.stringify({ cwd: repo }),
+    JSON.stringify({ cwd: repo, terminationReason: null }),
+    JSON.stringify({ cwd: repo, terminationReason: 42 }),
+    JSON.stringify({ cwd: repo, terminationReason: "" }),
+    JSON.stringify({ cwd: repo, terminationReason: " NO_TOOL_CALL ", fullyIdle: true })
+  ]) {
     const res = run("node", [STOP_HOOK], {
       cwd: repo,
       env: buildEnv(binDir),
@@ -1910,6 +1988,8 @@ test("stop hook emits valid allow JSON and exits 0 on empty, malformed, or non-o
     assert.equal(res.status, 0, res.stderr);
     assert.deepEqual(JSON.parse(res.stdout), { decision: "allow" });
   }
+
+  assert.equal(fs.existsSync(fakeStatePath), false, "Codex must never be spawned when terminationReason !== NO_TOOL_CALL");
 });
 
 test("stop hook emits decision allow and logs running tasks when the review gate is disabled", () => {
@@ -2051,7 +2131,7 @@ test("stop hook emits decision allow when Codex is unavailable even if the revie
       ...process.env,
       PATH: ""
     },
-    input: JSON.stringify({ cwd: repo })
+    input: JSON.stringify({ cwd: repo, terminationReason: "NO_TOOL_CALL", fullyIdle: true })
   });
 
   assert.equal(allowed.status, 0, allowed.stderr);
@@ -2078,7 +2158,7 @@ test("stop hook runs the actual task when auth status looks stale", () => {
   const allowed = run("node", [STOP_HOOK], {
     cwd: repo,
     env: buildEnv(binDir),
-    input: JSON.stringify({ cwd: repo })
+    input: JSON.stringify({ cwd: repo, terminationReason: "NO_TOOL_CALL", fullyIdle: true })
   });
 
   assert.equal(allowed.status, 0, allowed.stderr);
@@ -2173,9 +2253,7 @@ test("commands lazily start and reuse one shared app-server after first use", as
   assert.equal(review.status, 0, review.stderr);
 
   const brokerSession = loadBrokerSession(repo);
-  if (!brokerSession) {
-    return;
-  }
+  assert.ok(brokerSession, "Expected shared broker session to be active.");
 
   const adversarial = run("node", [SCRIPT, "adversarial-review"], {
     cwd: repo,
@@ -2213,9 +2291,7 @@ test("setup reuses an existing shared app-server without starting another one", 
   assert.equal(review.status, 0, review.stderr);
 
   const brokerSession = loadBrokerSession(repo);
-  if (!brokerSession) {
-    return;
-  }
+  assert.ok(brokerSession, "Expected shared broker session to be active.");
 
   const setup = run("node", [SCRIPT, "setup", "--json"], {
     cwd: repo,
@@ -2239,20 +2315,23 @@ test("status reports shared session runtime when a lazy broker is active", async
   run("git", ["commit", "-m", "init"], { cwd: repo });
   fs.writeFileSync(path.join(repo, "README.md"), "hello again\n");
 
+  const env = {
+    ...buildEnv(binDir),
+    CODEX_COMPANION_BROKER_IDLE_MS: "15000"
+  };
+
   const review = run("node", [SCRIPT, "review"], {
     cwd: repo,
-    env: buildEnv(binDir)
+    env
   });
   assert.equal(review.status, 0, review.stderr);
 
   const brokerSession = loadBrokerSession(repo);
-  if (!brokerSession) {
-    return;
-  }
+  assert.ok(brokerSession, "Expected shared broker session to be active.");
 
   const result = run("node", [SCRIPT, "status"], {
     cwd: repo,
-    env: buildEnv(binDir)
+    env
   });
 
   assert.equal(result.status, 0, result.stderr);
@@ -2339,4 +2418,534 @@ test("setup and status honor --cwd when reading shared session runtime", () => {
   const payload = JSON.parse(setup.stdout);
   assert.equal(payload.sessionRuntime.mode, "shared");
   assert.equal(payload.sessionRuntime.endpoint, "unix:/tmp/fake-broker.sock");
+});
+
+test("result for an explicit active job id reports that the job is still running", () => {
+  const workspace = makeTempDir();
+  const stateDir = resolveStateDir(workspace);
+  fs.mkdirSync(path.join(stateDir, "jobs"), { recursive: true });
+  fs.writeFileSync(
+    path.join(stateDir, "state.json"),
+    `${JSON.stringify(
+      {
+        version: 1,
+        config: { stopReviewGate: false },
+        jobs: [
+          {
+            id: "task-still-running",
+            status: "running",
+            title: "Codex Task",
+            jobClass: "task",
+            updatedAt: "2026-03-24T20:05:00.000Z"
+          }
+        ]
+      },
+      null,
+      2
+    )}\n`,
+    "utf8"
+  );
+
+  const result = run("node", [SCRIPT, "result", "task-still-running"], { cwd: workspace });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /Job task-still-running is still running/i);
+  assert.doesNotMatch(result.stderr, /No job found/i);
+});
+
+test("stop-gate review does not hijack user rescue --resume-last or task-resume-candidate", () => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  const fakeStatePath = path.join(binDir, "fake-codex-state.json");
+  installFakeCodex(binDir);
+  initGitRepo(repo);
+  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
+  run("git", ["add", "README.md"], { cwd: repo });
+  run("git", ["commit", "-m", "init"], { cwd: repo });
+
+  const env = {
+    ...buildEnv(binDir),
+    CODEX_COMPANION_SESSION_ID: "sess-stop-isolation"
+  };
+
+  assert.equal(run("node", [SCRIPT, "setup", "--enable-review-gate", "--json"], { cwd: repo, env }).status, 0);
+  const firstTask = run("node", [SCRIPT, "task", "initial user task"], { cwd: repo, env });
+  assert.equal(firstTask.status, 0, firstTask.stderr);
+
+  const stateAfterTask = loadState(repo);
+  const userTaskJob = stateAfterTask.jobs.find((job) => job.jobClass === "task");
+  assert.ok(userTaskJob?.threadId);
+
+  const hookResult = run("node", [STOP_HOOK], {
+    cwd: repo,
+    env,
+    input: JSON.stringify({
+      cwd: repo,
+      conversationId: "sess-stop-isolation",
+      terminationReason: "NO_TOOL_CALL",
+      fullyIdle: true,
+      executionNum: 0,
+      lastAssistantMessage: "Updated src/app.js."
+    })
+  });
+  assert.equal(hookResult.status, 0, hookResult.stderr);
+  assert.equal(JSON.parse(hookResult.stdout).decision, "continue");
+
+  const candidate = run("node", [SCRIPT, "task-resume-candidate", "--json"], { cwd: repo, env });
+  assert.equal(candidate.status, 0, candidate.stderr);
+  const candidatePayload = JSON.parse(candidate.stdout);
+  assert.equal(candidatePayload.available, true);
+  assert.equal(candidatePayload.candidate.id, userTaskJob.id);
+  assert.equal(candidatePayload.candidate.threadId, userTaskJob.threadId);
+
+  const resumed = run("node", [SCRIPT, "task", "--resume-last", "follow up user fix"], { cwd: repo, env });
+  assert.equal(resumed.status, 0, resumed.stderr);
+  const fakeState = JSON.parse(fs.readFileSync(fakeStatePath, "utf8"));
+  assert.equal(fakeState.lastTurnStart.threadId, userTaskJob.threadId);
+});
+
+test("stop hook fails open on Codex runtime errors and timeouts and warns about untagged active jobs", () => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir, "auth-run-fails");
+  initGitRepo(repo);
+  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
+  run("git", ["add", "README.md"], { cwd: repo });
+  run("git", ["commit", "-m", "init"], { cwd: repo });
+
+  const env = buildEnv(binDir);
+  assert.equal(run("node", [SCRIPT, "setup", "--enable-review-gate", "--json"], { cwd: repo, env }).status, 0);
+
+  upsertJob(repo, {
+    id: "task-untagged-live",
+    status: "running",
+    title: "Codex Task",
+    jobClass: "task"
+  });
+
+  const failedRun = run("node", [STOP_HOOK], {
+    cwd: repo,
+    env,
+    input: JSON.stringify({
+      cwd: repo,
+      conversationId: "conv-err",
+      terminationReason: "NO_TOOL_CALL",
+      fullyIdle: true
+    })
+  });
+  assert.equal(failedRun.status, 0, failedRun.stderr);
+  assert.deepEqual(JSON.parse(failedRun.stdout), { decision: "allow" });
+  assert.match(failedRun.stderr, /fail-open/i);
+  assert.match(failedRun.stderr, /task-untagged-live is still running/i);
+
+  const slowRepo = makeTempDir();
+  const slowBinDir = makeTempDir();
+  installFakeCodex(slowBinDir, "interruptible-slow-task");
+  initGitRepo(slowRepo);
+  fs.writeFileSync(path.join(slowRepo, "README.md"), "hello\n");
+  run("git", ["add", "README.md"], { cwd: slowRepo });
+  run("git", ["commit", "-m", "init"], { cwd: slowRepo });
+  const slowEnv = buildEnv(slowBinDir);
+  assert.equal(run("node", [SCRIPT, "setup", "--enable-review-gate", "--json"], { cwd: slowRepo, env: slowEnv }).status, 0);
+
+  const timedOut = run("node", [STOP_HOOK], {
+    cwd: slowRepo,
+    env: {
+      ...slowEnv,
+      CODEX_COMPANION_STOP_HOOK_TIMEOUT_MS: "50"
+    },
+    input: JSON.stringify({
+      cwd: slowRepo,
+      conversationId: "conv-timeout",
+      terminationReason: "NO_TOOL_CALL",
+      fullyIdle: true
+    })
+  });
+  assert.equal(timedOut.status, 0, timedOut.stderr);
+  assert.deepEqual(JSON.parse(timedOut.stdout), { decision: "allow" });
+  assert.match(timedOut.stderr, /timed out|deadline/i);
+
+  // R2-M4: Stop hook timeout AFTER the gate job transitions to running must finalize it out of running.
+  const timedOutAfterStart = run("node", [STOP_HOOK], {
+    cwd: slowRepo,
+    env: {
+      ...slowEnv,
+      CODEX_COMPANION_STOP_HOOK_TIMEOUT_MS: "1500"
+    },
+    input: JSON.stringify({
+      cwd: slowRepo,
+      conversationId: "conv-timeout-cleanup",
+      terminationReason: "NO_TOOL_CALL",
+      fullyIdle: true
+    })
+  });
+  assert.equal(timedOutAfterStart.status, 0, timedOutAfterStart.stderr);
+  assert.deepEqual(JSON.parse(timedOutAfterStart.stdout), { decision: "allow" });
+  assert.match(timedOutAfterStart.stderr, /timed out/i);
+
+  const gateJobsAfterTimeout = loadState(slowRepo).jobs.filter((job) => job.jobClass === "stop-gate");
+  assert.equal(
+    gateJobsAfterTimeout.some((job) => job.status === "running" || job.status === "queued"),
+    false,
+    `Expected no stuck running stop-gate jobs after timeout, got: ${JSON.stringify(gateJobsAfterTimeout)}`
+  );
+});
+
+test("stop hook enforces unified deadline on slow codex availability pre-check", () => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  initGitRepo(repo);
+  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
+  run("git", ["add", "README.md"], { cwd: repo });
+  run("git", ["commit", "-m", "init"], { cwd: repo });
+
+  const slowVersionScript = path.join(binDir, "codex");
+  writeExecutable(
+    slowVersionScript,
+    `#!/usr/bin/env node
+setTimeout(() => {
+  console.log("codex-cli 0.1.0");
+  process.exit(0);
+}, 10000);
+`
+  );
+  if (process.platform === "win32") {
+    fs.writeFileSync(path.join(binDir, "codex.cmd"), `@echo off\r\nnode "%~dp0codex" %*\r\n`, "utf8");
+  }
+
+  assert.equal(run("node", [SCRIPT, "setup", "--enable-review-gate", "--json"], { cwd: repo }).status, 0);
+
+  const startedAt = Date.now();
+  const result = run("node", [STOP_HOOK], {
+    cwd: repo,
+    env: {
+      ...buildEnv(binDir),
+      CODEX_COMPANION_STOP_HOOK_TIMEOUT_MS: "300"
+    },
+    input: JSON.stringify({
+      cwd: repo,
+      conversationId: "conv-precheck-timeout",
+      terminationReason: "NO_TOOL_CALL",
+      fullyIdle: true
+    })
+  });
+  const elapsedMs = Date.now() - startedAt;
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout), { decision: "allow" });
+  assert.match(result.stderr, /timed out|not set up/i);
+  assert.ok(elapsedMs < 6000, `Expected stop hook pre-check to honor deadline, took ${elapsedMs}ms`);
+});
+
+test("task prompts containing stop-gate template text are not misclassified as stop-gate jobs", async () => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir);
+  initGitRepo(repo);
+  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
+  run("git", ["add", "README.md"], { cwd: repo });
+  run("git", ["commit", "-m", "init"], { cwd: repo });
+
+  const env = buildEnv(binDir);
+  const promptWithMarker = "Explain this template line: Run a stop-gate review of the previous Antigravity turn.";
+
+  const fg = run("node", [SCRIPT, "task", promptWithMarker], { cwd: repo, env });
+  assert.equal(fg.status, 0, fg.stderr);
+  const fgJob = loadState(repo).jobs[0];
+  assert.equal(fgJob.jobClass, "task");
+  assert.equal(fgJob.kind, "task");
+  assert.equal(fgJob.resumable, true);
+  assert.equal(fgJob.title, "Codex Task");
+
+  const bg = run("node", [SCRIPT, "task", "--background", "--json", promptWithMarker], { cwd: repo, env });
+  assert.equal(bg.status, 0, bg.stderr);
+  const bgPayload = JSON.parse(bg.stdout);
+  assert.equal(bgPayload.title, "Codex Task");
+
+  await waitFor(
+    () => {
+      const job = loadState(repo).jobs.find((entry) => entry.id === bgPayload.jobId);
+      return job && job.status === "completed";
+    },
+    { timeoutMs: 15000 }
+  );
+
+  const completedBg = loadState(repo).jobs.find((entry) => entry.id === bgPayload.jobId);
+  assert.equal(completedBg.jobClass, "task");
+  assert.equal(completedBg.status, "completed");
+});
+
+test("single-arg task and adversarial-review prompts preserve Windows backslashes and do not inject flags", () => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  const fakeStatePath = path.join(binDir, "fake-codex-state.json");
+  installFakeCodex(binDir);
+  initGitRepo(repo);
+  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
+  run("git", ["add", "README.md"], { cwd: repo });
+  run("git", ["commit", "-m", "init"], { cwd: repo });
+  fs.writeFileSync(path.join(repo, "README.md"), "hello again\n");
+
+  const env = buildEnv(binDir);
+  const taskRun = run("node", [SCRIPT, "task", "inspect C:\\work\\test.js and explain --write behavior"], {
+    cwd: repo,
+    env
+  });
+  assert.equal(taskRun.status, 0, taskRun.stderr);
+  const fakeStateAfterTask = JSON.parse(fs.readFileSync(fakeStatePath, "utf8"));
+  assert.equal(fakeStateAfterTask.lastTurnStart.prompt, "inspect C:\\work\\test.js and explain --write behavior");
+  const latestTask = loadState(repo).jobs.find((job) => job.jobClass === "task");
+  assert.equal(latestTask.write, false, "Prompt text mentioning --write must not enable workspace-write");
+
+  const advRun = run(
+    "node",
+    [SCRIPT, "adversarial-review", "check C:\\work\\test.js and --background handling"],
+    { cwd: repo, env }
+  );
+  assert.equal(advRun.status, 0, advRun.stderr);
+  const fakeStateAfterAdv = JSON.parse(fs.readFileSync(fakeStatePath, "utf8"));
+  assert.match(fakeStateAfterAdv.lastTurnStart.prompt, /C:\\work\\test\.js and --background handling/);
+});
+
+test("adversarial-review exits non-zero and marks job failed on invalid structured schema output", () => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  initGitRepo(repo);
+  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
+  run("git", ["add", "README.md"], { cwd: repo });
+  run("git", ["commit", "-m", "init"], { cwd: repo });
+  fs.writeFileSync(path.join(repo, "README.md"), "hello again\n");
+
+  const codexScript = path.join(binDir, "codex");
+  const badPayload = JSON.stringify({
+    verdict: "not-a-valid-enum",
+    summary: "Bad verdict",
+    findings: [],
+    next_steps: []
+  });
+  writeExecutable(
+    codexScript,
+    `#!/usr/bin/env node
+const readline = require("node:readline");
+const args = process.argv.slice(2);
+if (args[0] === "--version") { console.log("codex-cli test"); process.exit(0); }
+if (args[0] === "app-server" && args[1] === "--help") { console.log("help"); process.exit(0); }
+if (args[0] !== "app-server") { process.exit(1); }
+const rl = readline.createInterface({ input: process.stdin });
+function send(msg) { process.stdout.write(JSON.stringify(msg) + "\\n"); }
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") send({ id: msg.id, result: { userAgent: "bad-schema-test" } });
+  else if (msg.method === "thread/start") {
+    send({ id: msg.id, result: { thread: { id: "thr_bad", cwd: msg.params.cwd }, model: "gpt-5.4" } });
+  } else if (msg.method === "turn/start") {
+    send({ id: msg.id, result: { turn: { id: "turn_bad", status: "inProgress", items: [], error: null } } });
+    send({ method: "turn/started", params: { threadId: "thr_bad", turn: { id: "turn_bad", status: "inProgress", items: [], error: null } } });
+    send({ method: "item/completed", params: { threadId: "thr_bad", turnId: "turn_bad", item: { type: "agentMessage", id: "m1", text: ${JSON.stringify(badPayload)}, phase: "final_answer" } } });
+    send({ method: "turn/completed", params: { threadId: "thr_bad", turn: { id: "turn_bad", status: "completed", items: [], error: null } } });
+  }
+});
+`
+  );
+  if (process.platform === "win32") {
+    fs.writeFileSync(path.join(binDir, "codex.cmd"), `@echo off\r\nnode "%~dp0codex" %*\r\n`, "utf8");
+  }
+
+  const res = run("node", [SCRIPT, "adversarial-review", "--json"], {
+    cwd: repo,
+    env: buildEnv(binDir)
+  });
+  assert.equal(res.status, 1);
+  const payload = JSON.parse(res.stdout);
+  assert.equal(payload.schemaValid, false);
+  assert.match(payload.validationError, /verdict/i);
+  assert.equal(payload.rawOutput, badPayload);
+  const job = loadState(repo).jobs[0];
+  assert.equal(job.status, "failed");
+});
+
+test("state pruning preserves active jobs, strips request from index, backs up corrupt state, and handles worker guards", () => {
+  const workspace = makeTempDir();
+  const stateDir = resolveStateDir(workspace);
+  const jobsDir = path.join(stateDir, "jobs");
+  fs.mkdirSync(jobsDir, { recursive: true });
+
+  // Active job older than 55 newer terminal jobs must NOT be pruned.
+  const activeJobId = "task-active-keep";
+  fs.writeFileSync(path.join(jobsDir, `${activeJobId}.json`), JSON.stringify({ id: activeJobId, status: "running" }), "utf8");
+  fs.writeFileSync(path.join(jobsDir, `${activeJobId}.log`), "live\n", "utf8");
+
+  updateState(workspace, (state) => {
+    state.jobs.push({
+      id: activeJobId,
+      status: "running",
+      jobClass: "task",
+      request: { secret: "should-be-stripped-from-index" },
+      updatedAt: "2026-01-01T00:00:00.000Z"
+    });
+    for (let i = 0; i < 55; i += 1) {
+      const id = `task-done-${String(i).padStart(2, "0")}`;
+      fs.writeFileSync(path.join(jobsDir, `${id}.json`), JSON.stringify({ id, status: "completed" }), "utf8");
+      fs.writeFileSync(path.join(jobsDir, `${id}.log`), "done\n", "utf8");
+      state.jobs.push({
+        id,
+        status: "completed",
+        jobClass: "task",
+        updatedAt: `2026-03-01T00:${String(i).padStart(2, "0")}:00.000Z`
+      });
+    }
+  });
+
+  const persisted = loadState(workspace);
+  const retainedActive = persisted.jobs.find((job) => job.id === activeJobId);
+  assert.ok(retainedActive, "Active job must never be pruned by 50-job cap");
+  assert.equal(Object.prototype.hasOwnProperty.call(retainedActive, "request"), false);
+  assert.equal(fs.existsSync(path.join(jobsDir, `${activeJobId}.json`)), true);
+  assert.equal(fs.existsSync(path.join(jobsDir, "task-done-00.json")), false, "Pruned terminal job file should be removed");
+
+  // Conditional terminal transition prevents overwriting cancelled job.
+  const cancelled = transitionJob(workspace, activeJobId, {
+    allowedFromStatuses: ["queued", "running"],
+    patch: { status: "cancelled", phase: "cancelled", pid: null }
+  });
+  assert.equal(cancelled.transitioned, true);
+  const lateComplete = transitionJob(workspace, activeJobId, {
+    allowedFromStatuses: ["queued", "running"],
+    patch: { status: "completed", phase: "done" }
+  });
+  assert.equal(lateComplete.transitioned, false);
+  assert.equal(loadState(workspace).jobs.find((job) => job.id === activeJobId).status, "cancelled");
+
+  // M4: workers reject path traversal job IDs and terminal jobs.
+  const badIdRun = run("node", [SCRIPT, "task-worker", "--cwd", workspace, "--job-id", "../escape"], { cwd: workspace });
+  assert.equal(badIdRun.status, 1);
+  assert.match(badIdRun.stderr, /Invalid job id/i);
+
+  const rerunCancelled = run("node", [SCRIPT, "task-worker", "--cwd", workspace, "--job-id", activeJobId], { cwd: workspace });
+  assert.equal(rerunCancelled.status, 1);
+  assert.match(rerunCancelled.stderr, /status-cancelled/i);
+
+  // H3: corrupt state.json is backed up as .corrupt-* and warns on stderr.
+  fs.writeFileSync(path.join(stateDir, "state.json"), "{corrupt-json", "utf8");
+  const statusOnCorrupt = run("node", [SCRIPT, "status", "--json"], { cwd: workspace });
+  assert.equal(statusOnCorrupt.status, 0, statusOnCorrupt.stderr);
+  assert.match(statusOnCorrupt.stderr, /corrupted state file preserved/i);
+  const corruptBackups = fs.readdirSync(stateDir).filter((name) => name.startsWith("state.json.corrupt-"));
+  assert.equal(corruptBackups.length, 1);
+  assert.equal(fs.readFileSync(path.join(stateDir, corruptBackups[0]), "utf8"), "{corrupt-json");
+});
+
+test("cancel skips killing a reused PID whose process identity does not match", async (t) => {
+  const workspace = makeTempDir();
+  const stateDir = resolveStateDir(workspace);
+  const jobsDir = path.join(stateDir, "jobs");
+  fs.mkdirSync(jobsDir, { recursive: true });
+
+  const unrelated = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+    cwd: workspace,
+    stdio: "ignore"
+  });
+  t.after(() => {
+    try {
+      unrelated.kill("SIGTERM");
+    } catch {
+      // Ignore already exited.
+    }
+  });
+
+  const logFile = path.join(jobsDir, "task-reused.log");
+  fs.writeFileSync(logFile, "", "utf8");
+  upsertJob(workspace, {
+    id: "task-reused",
+    status: "running",
+    title: "Codex Task",
+    jobClass: "task",
+    pid: unrelated.pid,
+    processIdentity: {
+      script: "codex-companion.mjs",
+      subcommand: "task-worker",
+      jobId: "task-reused",
+      mode: "worker",
+      processName: "node",
+      processStartTimeMs: Date.now() - 120_000
+    },
+    logFile
+  });
+
+  const cancel = run("node", [SCRIPT, "cancel", "task-reused", "--json"], { cwd: workspace });
+  assert.equal(cancel.status, 0, cancel.stderr);
+  const payload = JSON.parse(cancel.stdout);
+  assert.equal(payload.pidIdentityMismatch, true);
+  assert.equal(payload.processTerminated, false);
+
+  // Verify the unrelated process is still alive!
+  assert.doesNotThrow(() => process.kill(unrelated.pid, 0));
+});
+
+test("state locking preserves concurrent cross-process updates and PLUGIN_DATA isolation", async () => {
+  const workspace = makeTempDir();
+  const pluginDataDir = makeTempDir();
+  const stateModuleUrl = new URL("../scripts/lib/state.mjs", import.meta.url).href;
+
+  const env = {
+    ...process.env,
+    PLUGIN_DATA: pluginDataDir
+  };
+  delete env.CODEX_PLUGIN_DATA;
+
+  const workers = Array.from({ length: 6 }, (_, index) => {
+    const jobId = `task-concurrent-${index}`;
+    return new Promise((resolve, reject) => {
+      const child = spawn(
+        process.execPath,
+        [
+          "--input-type=module",
+          "-e",
+          `import { upsertJob } from ${JSON.stringify(stateModuleUrl)}; upsertJob(${JSON.stringify(workspace)}, { id: ${JSON.stringify(jobId)}, status: "running", jobClass: "task" });`
+        ],
+        { cwd: workspace, env, stdio: "pipe" }
+      );
+      let stderr = "";
+      child.stderr.on("data", (chunk) => {
+        stderr += chunk.toString("utf8");
+      });
+      child.on("exit", (code) => {
+        if (code === 0) {
+          resolve();
+        } else {
+          reject(new Error(`Worker ${index} exited ${code}: ${stderr}`));
+        }
+      });
+    });
+  });
+
+  await Promise.all(workers);
+
+  const prevPluginData = process.env.PLUGIN_DATA;
+  const prevCodexPluginData = process.env.CODEX_PLUGIN_DATA;
+  try {
+    delete process.env.CODEX_PLUGIN_DATA;
+    process.env.PLUGIN_DATA = pluginDataDir;
+    const stateDir = resolveStateDir(workspace);
+    assert.ok(stateDir.startsWith(path.join(pluginDataDir, "state")));
+    const persisted = loadState(workspace);
+    const ids = persisted.jobs.map((job) => job.id).sort();
+    assert.deepEqual(ids, [
+      "task-concurrent-0",
+      "task-concurrent-1",
+      "task-concurrent-2",
+      "task-concurrent-3",
+      "task-concurrent-4",
+      "task-concurrent-5"
+    ]);
+  } finally {
+    if (prevPluginData === undefined) {
+      delete process.env.PLUGIN_DATA;
+    } else {
+      process.env.PLUGIN_DATA = prevPluginData;
+    }
+    if (prevCodexPluginData !== undefined) {
+      process.env.CODEX_PLUGIN_DATA = prevCodexPluginData;
+    }
+  }
 });

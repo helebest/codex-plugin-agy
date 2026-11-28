@@ -113,7 +113,7 @@ Delegates debugging, research, or explicit code fixes to the `codex-rescue` suba
 /codex-cancel task-xyz789
 ```
 
-Finished job reports include the Codex session ID and `codex resume <threadId>` command so you can continue directly in the Codex CLI or app.
+Finished job reports include the Codex session ID, and persistent rescue task reports also include the `codex resume <threadId>` command so you can continue directly in the Codex CLI or app.
 
 ### `/codex-setup` & Stop-Time Review Gate
 
@@ -125,8 +125,8 @@ Finished job reports include the Codex session ID and `codex resume <threadId>` 
 
 When the review gate is enabled, `hooks.json` registers a `Stop` hook (`scripts/stop-review-gate-hook.mjs`) that evaluates the latest Antigravity response and repository state before stopping:
 
-- Automatically allows stopping when the review gate is disabled, `terminationReason !== "NO_TOOL_CALL"`, background tasks are still active (`fullyIdle === false`), `executionNum >= 3` (hard anti-loop cap), or Codex CLI is unavailable.
-- Emits `{"decision": "continue", "reason": "..."}` only when Codex finds unresolved issues from the previous turn's code edits.
+- Automatically allows stopping (fails open) when the review gate is disabled, `terminationReason !== "NO_TOOL_CALL"`, background tasks are still active (`fullyIdle === false`), `executionNum >= 3` (hard anti-loop cap), Codex CLI is unavailable, or the stop-gate review errors or times out.
+- Emits `{"decision": "continue", "reason": "..."}` only when Codex finds unresolved issues (`BLOCK:`) from the previous turn's code edits.
 
 ### Headless Single-Shot Mode (`agy -p`)
 

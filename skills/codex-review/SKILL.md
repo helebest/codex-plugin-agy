@@ -16,6 +16,7 @@ Run a read-only Codex code review through the shared built-in reviewer (`scripts
 - **Never** use shell variables (`$VAR`, `${VAR}`), command substitutions (`$(...)`), or command chaining (`&&`, `;`) so Antigravity's **Always Allow** prefix matching stays active.
 - Run read-only git sizing commands with `BypassSandbox: false`.
 - Run `node "<plugin_root>/scripts/codex-companion.mjs" ...` with `BypassSandbox: true` (required for `~/.codex` auth and API network access).
+- When `Conversation ID` is present in `<user_information>`, pass `--session-id "<Conversation ID>"` as a literal argument (never via shell variable expansion).
 
 ## Argument & Scope Rules
 

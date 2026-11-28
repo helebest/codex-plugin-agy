@@ -16,6 +16,7 @@ Run a steerable challenge review (`scripts/codex-companion.mjs adversarial-revie
 - **Never** use shell variables (`$VAR`, `${VAR}`), command substitutions (`$(...)`), or command chaining (`&&`, `;`) so Antigravity's **Always Allow** prefix matching stays active.
 - Run read-only git sizing commands with `BypassSandbox: false`.
 - Run `node "<plugin_root>/scripts/codex-companion.mjs" ...` with `BypassSandbox: true`.
+- When `Conversation ID` is present in `<user_information>`, pass `--session-id "<Conversation ID>"` as a literal argument (never via shell variable expansion).
 
 ## Argument & Targeting Rules
 

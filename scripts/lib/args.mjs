@@ -77,17 +77,31 @@ export function splitRawArgumentString(raw) {
   const tokens = [];
   let current = "";
   let quote = null;
-  let escaping = false;
 
-  for (const character of raw) {
-    if (escaping) {
-      current += character;
-      escaping = false;
-      continue;
-    }
+  for (let index = 0; index < raw.length; index += 1) {
+    const character = raw[index];
+    const next = index + 1 < raw.length ? raw[index + 1] : null;
 
     if (character === "\\") {
-      escaping = true;
+      if (quote === "'") {
+        current += character;
+        continue;
+      }
+      if (quote === "\"") {
+        if (next === "\"" || next === "\\") {
+          current += next;
+          index += 1;
+        } else {
+          current += character;
+        }
+        continue;
+      }
+      if (next !== null && (next === "\"" || next === "'" || next === "\\" || /\s/.test(next))) {
+        current += next;
+        index += 1;
+        continue;
+      }
+      current += character;
       continue;
     }
 
@@ -114,10 +128,6 @@ export function splitRawArgumentString(raw) {
     }
 
     current += character;
-  }
-
-  if (escaping) {
-    current += "\\";
   }
 
   if (current) {

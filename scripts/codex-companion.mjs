@@ -22,13 +22,24 @@ import {
 } from "./lib/codex.mjs";
 import { readStdinIfPiped } from "./lib/fs.mjs";
 import { collectReviewContext, ensureGitRepository, resolveReviewTarget } from "./lib/git.mjs";
-import { binaryAvailable, terminateProcessTree } from "./lib/process.mjs";
+import {
+  binaryAvailable,
+  isProcessAlive,
+  terminateProcessTree,
+  verifyProcessIdentity,
+  waitForProcessExit
+} from "./lib/process.mjs";
 import { loadPromptTemplate, interpolateTemplate } from "./lib/prompts.mjs";
 import {
+  assertValidJobId,
+  claimQueuedJob,
   generateJobId,
   getConfig,
+  isActiveJobStatus,
   listJobs,
+  resolveJobLogFile,
   setConfig,
+  transitionJob,
   upsertJob,
   writeJobFile
 } from "./lib/state.mjs";
@@ -59,7 +70,8 @@ import {
   renderJobStatusReport,
   renderSetupReport,
   renderStatusReport,
-  renderTaskResult
+  renderTaskResult,
+  validateReviewResultSchema
 } from "./lib/render.mjs";
 
 const ROOT_DIR = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
@@ -68,7 +80,6 @@ const DEFAULT_STATUS_WAIT_TIMEOUT_MS = 240000;
 const DEFAULT_STATUS_POLL_INTERVAL_MS = 2000;
 const VALID_REASONING_EFFORTS = new Set(["none", "minimal", "low", "medium", "high", "xhigh"]);
 const MODEL_ALIASES = new Map([["spark", "gpt-5.3-codex-spark"]]);
-const STOP_REVIEW_TASK_MARKER = "Run a stop-gate review of the previous Antigravity turn.";
 
 function printUsage() {
   console.log(
@@ -124,12 +135,16 @@ function normalizeReasoningEffort(effort) {
   return normalized;
 }
 
-function normalizeArgv(argv) {
-  if (argv.length === 1) {
-    const [raw] = argv;
-    if (!raw || !raw.trim()) {
-      return [];
-    }
+function normalizeArgv(argv, options = {}) {
+  if (!options.allowLegacyRawArgs || argv.length !== 1) {
+    return argv;
+  }
+  const [raw] = argv;
+  if (!raw || !raw.trim()) {
+    return [];
+  }
+  const trimmed = raw.trim();
+  if (/^--?[a-zA-Z]/.test(trimmed) && /\s/.test(trimmed)) {
     return splitRawArgumentString(raw);
   }
   return argv;
@@ -138,7 +153,7 @@ function normalizeArgv(argv) {
 function parseCommandInput(argv, config = {}) {
   const baseValueOptions = ["cwd", "session-id"];
   const mergedValueOptions = [...new Set([...baseValueOptions, ...(config.valueOptions ?? [])])];
-  return parseArgs(normalizeArgv(argv), {
+  return parseArgs(normalizeArgv(argv, { allowLegacyRawArgs: Boolean(config.allowLegacyRawArgs) }), {
     ...config,
     valueOptions: mergedValueOptions,
     aliasMap: {
@@ -291,10 +306,6 @@ function renderStatusPayload(report, asJson) {
   return asJson ? report : renderStatusReport(report);
 }
 
-function isActiveJobStatus(status) {
-  return status === "queued" || status === "running";
-}
-
 function filterJobsForCurrentSession(jobs, sessionId) {
   if (!sessionId) {
     return jobs;
@@ -302,14 +313,23 @@ function filterJobsForCurrentSession(jobs, sessionId) {
   return jobs.filter((job) => job.sessionId === sessionId);
 }
 
+function isResumableTaskJob(job) {
+  if (!job || job.jobClass !== "task") {
+    return false;
+  }
+  if (job.resumable === false || job.kind === "stop-review-gate" || job.title === "Codex Stop Gate Review") {
+    return false;
+  }
+  return true;
+}
+
 function findLatestResumableTaskJob(jobs) {
   return (
     jobs.find(
       (job) =>
-        job.jobClass === "task" &&
+        isResumableTaskJob(job) &&
         job.threadId &&
-        job.status !== "queued" &&
-        job.status !== "running"
+        !isActiveJobStatus(job.status)
     ) ?? null
   );
 }
@@ -337,7 +357,7 @@ async function resolveLatestTrackedTaskThread(cwd, options = {}) {
   const sessionId = options.sessionId ?? resolveSessionId();
   const jobs = sortJobsNewestFirst(listJobs(workspaceRoot)).filter((job) => job.id !== options.excludeJobId);
   const visibleJobs = filterJobsForCurrentSession(jobs, sessionId);
-  const activeTask = visibleJobs.find((job) => job.jobClass === "task" && (job.status === "queued" || job.status === "running"));
+  const activeTask = visibleJobs.find((job) => isResumableTaskJob(job) && isActiveJobStatus(job.status));
   if (activeTask) {
     throw new Error(`Task ${activeTask.id} is still running. Use /codex-status before continuing it.`);
   }
@@ -418,6 +438,9 @@ async function executeReviewRun(request) {
     status: result.status,
     failureMessage: result.error?.message ?? result.stderr
   });
+  const validationError = parsed.parsed ? validateReviewResultSchema(parsed.parsed) : null;
+  const schemaValid = Boolean(parsed.parsed && !parsed.parseError && !validationError);
+  const exitStatus = result.status !== 0 ? result.status : schemaValid ? 0 : 1;
   const payload = {
     review: reviewName,
     target,
@@ -433,14 +456,16 @@ async function executeReviewRun(request) {
       stdout: result.finalMessage,
       reasoning: result.reasoningSummary
     },
-    result: parsed.parsed,
+    result: schemaValid ? parsed.parsed : parsed.parsed,
+    schemaValid,
+    validationError,
     rawOutput: parsed.rawOutput,
     parseError: parsed.parseError,
     reasoningSummary: result.reasoningSummary
   };
 
   return {
-    exitStatus: result.status,
+    exitStatus,
     threadId: result.threadId,
     turnId: result.turnId,
     payload,
@@ -449,7 +474,9 @@ async function executeReviewRun(request) {
       targetLabel: context.target.label,
       reasoningSummary: result.reasoningSummary
     }),
-    summary: parsed.parsed?.summary ?? parsed.parseError ?? firstMeaningfulLine(result.finalMessage, `${reviewName} finished.`),
+    summary: schemaValid
+      ? parsed.parsed.summary
+      : validationError ?? parsed.parseError ?? firstMeaningfulLine(result.finalMessage, `${reviewName} finished.`),
     jobTitle: `Codex ${reviewName}`,
     jobClass: "review",
     targetLabel: context.target.label
@@ -462,7 +489,8 @@ async function executeTaskRun(request) {
 
   const taskMetadata = buildTaskRunMetadata({
     prompt: request.prompt,
-    resumeLast: request.resumeLast
+    resumeLast: request.resumeLast,
+    stopGate: Boolean(request.stopGate)
   });
 
   let resumeThreadId = null;
@@ -481,6 +509,7 @@ async function executeTaskRun(request) {
     throw new Error("Provide a prompt, a prompt file, piped stdin, or use --resume-last.");
   }
 
+  const persistThread = !taskMetadata.isStopGate;
   const result = await runAppServerTurn(workspaceRoot, {
     resumeThreadId,
     prompt: request.prompt,
@@ -489,8 +518,11 @@ async function executeTaskRun(request) {
     effort: request.effort,
     sandbox: request.write ? "workspace-write" : "read-only",
     onProgress: request.onProgress,
-    persistThread: true,
-    threadName: resumeThreadId ? null : buildPersistentTaskThreadName(request.prompt || DEFAULT_CONTINUE_PROMPT)
+    persistThread,
+    threadName:
+      !persistThread || resumeThreadId
+        ? null
+        : buildPersistentTaskThreadName(request.prompt || DEFAULT_CONTINUE_PROMPT)
   });
 
   const rawOutput = typeof result.finalMessage === "string" ? result.finalMessage : "";
@@ -523,7 +555,7 @@ async function executeTaskRun(request) {
     rendered,
     summary: firstMeaningfulLine(rawOutput, firstMeaningfulLine(failureMessage, `${taskMetadata.title} finished.`)),
     jobTitle: taskMetadata.title,
-    jobClass: "task",
+    jobClass: taskMetadata.jobClass,
     write: Boolean(request.write)
   };
 }
@@ -536,9 +568,14 @@ function buildReviewJobMetadata(reviewName, target) {
   };
 }
 
-function buildTaskRunMetadata({ prompt, resumeLast = false }) {
-  if (!resumeLast && String(prompt ?? "").includes(STOP_REVIEW_TASK_MARKER)) {
+function buildTaskRunMetadata({ prompt, resumeLast = false, stopGate = false }) {
+  if (stopGate) {
     return {
+      isStopGate: true,
+      prefix: "stop-gate",
+      kind: "stop-review-gate",
+      jobClass: "stop-gate",
+      resumable: false,
       title: "Codex Stop Gate Review",
       summary: "Stop-gate review of previous Antigravity turn"
     };
@@ -547,6 +584,11 @@ function buildTaskRunMetadata({ prompt, resumeLast = false }) {
   const title = resumeLast ? "Codex Resume" : "Codex Task";
   const fallbackSummary = resumeLast ? DEFAULT_CONTINUE_PROMPT : "Task";
   return {
+    isStopGate: false,
+    prefix: "task",
+    kind: "task",
+    jobClass: "task",
+    resumable: true,
     title,
     summary: shorten(prompt || fallbackSummary)
   };
@@ -557,23 +599,38 @@ function renderQueuedJobLaunch(payload) {
 }
 
 function getJobKindLabel(kind, jobClass) {
+  if (kind === "stop-review-gate") {
+    return "stop-gate";
+  }
   if (kind === "adversarial-review") {
     return "adversarial-review";
   }
   return jobClass === "review" ? "review" : "rescue";
 }
 
-function createCompanionJob({ prefix, kind, title, workspaceRoot, jobClass, summary, write = false, sessionId = null }) {
+function createCompanionJob({
+  id = null,
+  prefix,
+  kind,
+  title,
+  workspaceRoot,
+  jobClass,
+  summary,
+  write = false,
+  resumable = false,
+  sessionId = null
+}) {
   return createJobRecord(
     {
-      id: generateJobId(prefix),
+      id: id ? assertValidJobId(id) : generateJobId(prefix),
       kind,
       kindLabel: getJobKindLabel(kind, jobClass),
       title,
       workspaceRoot,
       jobClass,
       summary,
-      write
+      write,
+      resumable
     },
     { sessionId }
   );
@@ -591,20 +648,22 @@ function createTrackedProgress(job, options = {}) {
   };
 }
 
-function buildTaskJob(workspaceRoot, taskMetadata, write, sessionId = null) {
+function buildTaskJob(workspaceRoot, taskMetadata, write, sessionId = null, id = null) {
   return createCompanionJob({
-    prefix: "task",
-    kind: "task",
+    id,
+    prefix: taskMetadata.prefix,
+    kind: taskMetadata.kind,
     title: taskMetadata.title,
     workspaceRoot,
-    jobClass: "task",
+    jobClass: taskMetadata.jobClass,
     summary: taskMetadata.summary,
     write,
+    resumable: taskMetadata.resumable,
     sessionId
   });
 }
 
-function buildTaskRequest({ cwd, model, effort, prompt, write, resumeLast, jobId, sessionId }) {
+function buildTaskRequest({ cwd, model, effort, prompt, write, resumeLast, stopGate = false, jobId, sessionId }) {
   return {
     cwd,
     model,
@@ -612,6 +671,7 @@ function buildTaskRequest({ cwd, model, effort, prompt, write, resumeLast, jobId
     prompt,
     write,
     resumeLast,
+    stopGate,
     jobId,
     sessionId
   };
@@ -632,12 +692,32 @@ function requireTaskRequest(prompt, resumeLast) {
   }
 }
 
+function buildCurrentProcessIdentity({ subcommand = null, jobId, mode, cmdlineHasJobId = false }) {
+  return {
+    script: "codex-companion.mjs",
+    subcommand,
+    jobId,
+    mode,
+    ...(cmdlineHasJobId ? { cmdlineHasJobId: true } : {}),
+    processName: path.basename(process.execPath).replace(/\.exe$/i, ""),
+    processStartTimeMs: Math.round(Date.now() - process.uptime() * 1000)
+  };
+}
+
 async function runForegroundCommand(job, runner, options = {}) {
   const { logFile, progress } = createTrackedProgress(job, {
     logFile: options.logFile,
     stderr: !options.json
   });
-  const execution = await runTrackedJob(job, () => runner(progress), { logFile });
+  const execution = await runTrackedJob(job, () => runner(progress), {
+    logFile,
+    processIdentity: buildCurrentProcessIdentity({
+      subcommand: options.subcommand ?? null,
+      jobId: job.id,
+      mode: "foreground",
+      cmdlineHasJobId: Boolean(options.cmdlineHasJobId)
+    })
+  });
   outputResult(options.json ? execution.payload : execution.rendered, options.json);
   if (execution.exitStatus !== 0) {
     process.exitCode = execution.exitStatus;
@@ -666,33 +746,44 @@ function enqueueBackgroundJob(workerSubcommand, cwd, job, request, sessionId = n
   const { logFile } = createTrackedProgress(job);
   appendLogLine(logFile, "Queued for background execution.");
 
-  const queuedRecord = {
+  const processIdentity = {
+    script: "codex-companion.mjs",
+    subcommand: workerSubcommand,
+    jobId: job.id,
+    mode: "worker",
+    processName: path.basename(process.execPath).replace(/\.exe$/i, ""),
+    processStartTimeMs: Date.now()
+  };
+  const indexRecord = {
     ...job,
     status: "queued",
     phase: "queued",
     pid: null,
-    logFile,
+    processIdentity,
+    logFile
+  };
+  const queuedStoredRecord = {
+    ...indexRecord,
     request
   };
-  writeJobFile(job.workspaceRoot, job.id, queuedRecord);
-  upsertJob(job.workspaceRoot, queuedRecord);
+  writeJobFile(job.workspaceRoot, job.id, queuedStoredRecord);
+  upsertJob(job.workspaceRoot, indexRecord);
 
   const child = spawnDetachedWorker(workerSubcommand, cwd, job.id, sessionId);
-  if (Number.isFinite(child.pid)) {
-    const latestStored = readStoredJob(job.workspaceRoot, job.id);
-    if (!latestStored || latestStored.status === "queued") {
-      writeJobFile(job.workspaceRoot, job.id, {
-        ...(latestStored ?? queuedRecord),
-        pid: child.pid
-      });
-    }
-    const latestIndexed = listJobs(job.workspaceRoot).find((entry) => entry.id === job.id);
-    if (!latestIndexed || latestIndexed.status === "queued") {
-      upsertJob(job.workspaceRoot, {
-        id: job.id,
-        pid: child.pid
-      });
-    }
+  if (Number.isInteger(child.pid) && child.pid > 0) {
+    transitionJob(job.workspaceRoot, job.id, {
+      allowedFromStatuses: ["queued"],
+      patch: { pid: child.pid },
+      mutateStoredJob(existingStored) {
+        if (!existingStored || existingStored.status !== "queued") {
+          return null;
+        }
+        return {
+          ...existingStored,
+          pid: child.pid
+        };
+      }
+    });
   }
 
   return {
@@ -707,7 +798,7 @@ function enqueueBackgroundJob(workerSubcommand, cwd, job, request, sessionId = n
   };
 }
 
-async function runStoredWorker(argv, workerName, runExecution) {
+async function runStoredWorker(argv, workerName, expectedJobClass, runExecution) {
   const { options } = parseCommandInput(argv, {
     valueOptions: ["job-id"]
   });
@@ -716,39 +807,57 @@ async function runStoredWorker(argv, workerName, runExecution) {
     throw new Error(`Missing required --job-id for ${workerName}.`);
   }
 
+  const jobId = assertValidJobId(options["job-id"]);
   const workspaceRoot = resolveCommandWorkspace(options);
-  const storedJob = readStoredJob(workspaceRoot, options["job-id"]);
-  if (!storedJob) {
-    throw new Error(`No stored job found for ${options["job-id"]}.`);
+  const processIdentity = buildCurrentProcessIdentity({
+    subcommand: workerName,
+    jobId,
+    mode: "worker"
+  });
+
+  const claim = claimQueuedJob(workspaceRoot, jobId, {
+    expectedJobClass,
+    patch: { processIdentity }
+  });
+  if (!claim.claimed) {
+    throw new Error(`Cannot execute ${workerName} for job ${jobId} (${claim.reason}).`);
   }
 
-  const request = storedJob.request;
-  if (!request || typeof request !== "object") {
-    throw new Error(`Stored job ${options["job-id"]} is missing its request payload.`);
-  }
+  const request = claim.request;
+  const trustedCwd =
+    typeof request.cwd === "string" && request.cwd && resolveWorkspaceRoot(request.cwd) === workspaceRoot
+      ? request.cwd
+      : workspaceRoot;
+  const trustedRequest = {
+    ...request,
+    cwd: trustedCwd,
+    jobId
+  };
 
-  const { logFile, progress } = createTrackedProgress(
+  const logFile = resolveJobLogFile(workspaceRoot, jobId);
+  const { progress } = createTrackedProgress(
     {
-      ...storedJob,
+      ...claim.job,
       workspaceRoot
     },
     {
-      logFile: storedJob.logFile ?? null
+      logFile
     }
   );
   await runTrackedJob(
     {
-      ...storedJob,
+      ...claim.job,
       workspaceRoot,
       logFile
     },
-    () => runExecution(request, progress),
-    { logFile }
+    () => runExecution(trustedRequest, progress),
+    { logFile, alreadyClaimed: true, processIdentity }
   );
 }
 
 async function handleReviewCommand(argv, config) {
   const { options, positionals } = parseCommandInput(argv, {
+    allowLegacyRawArgs: Boolean(config.allowLegacyRawArgs),
     valueOptions: ["base", "scope", "model"],
     booleanOptions: ["json", "background", "wait"],
     aliasMap: {
@@ -783,6 +892,7 @@ async function handleReviewCommand(argv, config) {
     workspaceRoot,
     jobClass: "review",
     summary: metadata.summary,
+    resumable: false,
     sessionId
   });
 
@@ -813,21 +923,22 @@ async function handleReviewCommand(argv, config) {
         reviewName: config.reviewName,
         onProgress: progress
       }),
-    { json: options.json }
+    { json: options.json, subcommand: config.reviewName === "Adversarial Review" ? "adversarial-review" : "review" }
   );
 }
 
 async function handleReview(argv) {
   return handleReviewCommand(argv, {
     reviewName: "Review",
+    allowLegacyRawArgs: true,
     validateRequest: validateNativeReviewRequest
   });
 }
 
 async function handleTask(argv) {
   const { options, positionals } = parseCommandInput(argv, {
-    valueOptions: ["model", "effort", "prompt-file"],
-    booleanOptions: ["json", "write", "resume-last", "resume", "fresh", "background"],
+    valueOptions: ["model", "effort", "prompt-file", "job-id"],
+    booleanOptions: ["json", "write", "resume-last", "resume", "fresh", "background", "stop-gate"],
     aliasMap: {
       m: "model"
     }
@@ -846,9 +957,22 @@ async function handleTask(argv) {
     throw new Error("Choose either --resume/--resume-last or --fresh.");
   }
   const write = Boolean(options.write);
+  const stopGate = Boolean(options["stop-gate"]);
+  if (stopGate && options.background) {
+    throw new Error("--stop-gate cannot be combined with --background.");
+  }
+  if (stopGate && resumeLast) {
+    throw new Error("--stop-gate cannot be combined with --resume/--resume-last.");
+  }
+  const requestedJobId = options["job-id"] ? assertValidJobId(options["job-id"]) : null;
+  if (requestedJobId && !stopGate) {
+    throw new Error("--job-id is only supported with --stop-gate.");
+  }
+
   const taskMetadata = buildTaskRunMetadata({
     prompt,
-    resumeLast
+    resumeLast,
+    stopGate
   });
 
   if (options.background) {
@@ -863,6 +987,7 @@ async function handleTask(argv) {
       prompt,
       write,
       resumeLast,
+      stopGate: taskMetadata.isStopGate,
       jobId: job.id,
       sessionId
     });
@@ -871,7 +996,7 @@ async function handleTask(argv) {
     return;
   }
 
-  const job = buildTaskJob(workspaceRoot, taskMetadata, write, sessionId);
+  const job = buildTaskJob(workspaceRoot, taskMetadata, write, sessionId, requestedJobId);
   await runForegroundCommand(
     job,
     (progress) =>
@@ -882,16 +1007,17 @@ async function handleTask(argv) {
         prompt,
         write,
         resumeLast,
+        stopGate: taskMetadata.isStopGate,
         jobId: job.id,
         sessionId,
         onProgress: progress
       }),
-    { json: options.json }
+    { json: options.json, subcommand: "task", cmdlineHasJobId: Boolean(requestedJobId) }
   );
 }
 
 async function handleTaskWorker(argv) {
-  await runStoredWorker(argv, "task-worker", (request, progress) =>
+  await runStoredWorker(argv, "task-worker", "task", (request, progress) =>
     executeTaskRun({
       ...request,
       onProgress: progress
@@ -900,7 +1026,7 @@ async function handleTaskWorker(argv) {
 }
 
 async function handleReviewWorker(argv) {
-  await runStoredWorker(argv, "review-worker", (request, progress) =>
+  await runStoredWorker(argv, "review-worker", "review", (request, progress) =>
     executeReviewRun({
       ...request,
       onProgress: progress
@@ -1010,42 +1136,172 @@ async function handleCancel(argv) {
     );
   }
 
-  terminateProcessTree(job.pid ?? Number.NaN);
-  appendLogLine(job.logFile, "Cancelled by user.");
+  // Re-read latest job state after awaiting turn/interrupt to avoid stale PID or overwriting terminal state.
+  let latestJob = listJobs(workspaceRoot).find((entry) => entry.id === job.id) ?? job;
+  const latestStored = readStoredJob(workspaceRoot, job.id) ?? existing;
+
+  if (!isActiveJobStatus(latestJob.status)) {
+    const payload = {
+      jobId: latestJob.id,
+      status: latestJob.status,
+      title: latestJob.title,
+      alreadyFinished: true,
+      terminationConfirmed: false,
+      turnInterruptAttempted: interrupt.attempted,
+      turnInterrupted: interrupt.interrupted
+    };
+    outputCommandResult(payload, renderCancelReport(latestJob, { alreadyFinished: true }), options.json);
+    return;
+  }
+
+  const targetPid = Number.isInteger(latestJob.pid) && latestJob.pid > 0
+    ? latestJob.pid
+    : Number.isInteger(latestStored.pid) && latestStored.pid > 0
+      ? latestStored.pid
+      : null;
+
+  let terminationConfirmed = true;
+  let processTerminated = false;
+  let signalDelivered = false;
+  let pidIdentityMismatch = false;
+  let cancelDetail = null;
+
+  if (targetPid !== null) {
+    const identity = latestJob.processIdentity ?? latestStored.processIdentity ?? null;
+    const identityCheck = verifyProcessIdentity(targetPid, identity);
+
+    if (!identityCheck.alive) {
+      terminationConfirmed = true;
+      cancelDetail = `Worker process ${targetPid} had already exited.`;
+    } else if (identityCheck.verified === false) {
+      pidIdentityMismatch = true;
+      terminationConfirmed = true;
+      cancelDetail = `Skipped killing PID ${targetPid} because it now belongs to a different process.`;
+      appendLogLine(latestJob.logFile ?? job.logFile, cancelDetail);
+    } else if (identityCheck.verified !== true) {
+      terminationConfirmed = false;
+      processTerminated = false;
+      cancelDetail = `Skipped killing PID ${targetPid} because process identity could not be verified (${identityCheck.reason}).`;
+      appendLogLine(latestJob.logFile ?? job.logFile, cancelDetail);
+    } else {
+      try {
+        const killOutcome = terminateProcessTree(targetPid);
+        signalDelivered = Boolean(killOutcome.delivered);
+        const exited = await waitForProcessExit(targetPid, { timeoutMs: 1_500, pollIntervalMs: 40 });
+        if (exited) {
+          processTerminated = true;
+          terminationConfirmed = true;
+        } else {
+          processTerminated = false;
+          terminationConfirmed = false;
+          cancelDetail = signalDelivered
+            ? `Sent termination signal to PID ${targetPid}, but the process is still running.`
+            : `Unable to confirm termination of PID ${targetPid}.`;
+          appendLogLine(latestJob.logFile ?? job.logFile, cancelDetail);
+        }
+      } catch (error) {
+        terminationConfirmed = false;
+        processTerminated = false;
+        cancelDetail = `Failed to terminate PID ${targetPid}: ${error instanceof Error ? error.message : String(error)}`;
+        appendLogLine(latestJob.logFile ?? job.logFile, cancelDetail);
+      }
+    }
+  }
 
   const completedAt = nowIso();
-  const nextJob = {
-    ...job,
+  if (!terminationConfirmed) {
+    transitionJob(workspaceRoot, job.id, {
+      allowedFromStatuses: ["queued", "running"],
+      patch: {
+        cancelRequestedAt: completedAt
+      },
+      mutateStoredJob(stored) {
+        if (!stored || !isActiveJobStatus(stored.status)) {
+          return null;
+        }
+        return {
+          ...stored,
+          cancelRequestedAt: completedAt
+        };
+      }
+    });
+
+    const payload = {
+      jobId: latestJob.id,
+      status: latestJob.status,
+      title: latestJob.title,
+      cancelRequested: true,
+      terminationConfirmed: false,
+      signalDelivered,
+      processTerminated,
+      pidIdentityMismatch,
+      detail: cancelDetail,
+      turnInterruptAttempted: interrupt.attempted,
+      turnInterrupted: interrupt.interrupted
+    };
+    outputCommandResult(
+      payload,
+      renderCancelReport(latestJob, { terminationConfirmed: false, detail: cancelDetail }),
+      options.json
+    );
+    process.exitCode = 1;
+    return;
+  }
+
+  const cancelPatch = {
     status: "cancelled",
     phase: "cancelled",
     pid: null,
     completedAt,
     errorMessage: "Cancelled by user."
   };
-
-  writeJobFile(workspaceRoot, job.id, {
-    ...existing,
-    ...nextJob,
-    cancelledAt: completedAt
+  const transition = transitionJob(workspaceRoot, job.id, {
+    allowedFromStatuses: ["queued", "running"],
+    patch: cancelPatch,
+    mutateStoredJob(stored) {
+      const { request: _droppedRequest, ...base } = stored ?? latestStored;
+      return {
+        ...base,
+        ...latestJob,
+        ...cancelPatch,
+        cancelledAt: completedAt
+      };
+    }
   });
-  upsertJob(workspaceRoot, {
-    id: job.id,
-    status: "cancelled",
-    phase: "cancelled",
-    pid: null,
-    errorMessage: "Cancelled by user.",
-    completedAt
-  });
 
+  if (!transition.transitioned && transition.job) {
+    const payload = {
+      jobId: transition.job.id,
+      status: transition.job.status,
+      title: transition.job.title,
+      alreadyFinished: true,
+      terminationConfirmed,
+      signalDelivered,
+      processTerminated,
+      pidIdentityMismatch,
+      turnInterruptAttempted: interrupt.attempted,
+      turnInterrupted: interrupt.interrupted
+    };
+    outputCommandResult(payload, renderCancelReport(transition.job, { alreadyFinished: true }), options.json);
+    return;
+  }
+
+  appendLogLine(latestJob.logFile ?? job.logFile, "Cancelled by user.");
+  const nextJob = transition.job ?? { ...latestJob, ...cancelPatch };
   const payload = {
-    jobId: job.id,
+    jobId: nextJob.id,
     status: "cancelled",
-    title: job.title,
+    title: nextJob.title,
+    terminationConfirmed: true,
+    signalDelivered,
+    processTerminated,
+    pidIdentityMismatch,
+    ...(cancelDetail ? { detail: cancelDetail } : {}),
     turnInterruptAttempted: interrupt.attempted,
     turnInterrupted: interrupt.interrupted
   };
 
-  outputCommandResult(payload, renderCancelReport(nextJob), options.json);
+  outputCommandResult(payload, renderCancelReport(nextJob, { detail: cancelDetail }), options.json);
 }
 
 async function main() {
