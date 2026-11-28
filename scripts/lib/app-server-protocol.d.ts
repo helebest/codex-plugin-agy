@@ -1,7 +1,7 @@
 import type {
   ClientInfo,
-  InitializeCapabilities,
-  InitializeParams,
+  InitializeCapabilities as RawInitializeCapabilities,
+  InitializeParams as RawInitializeParams,
   InitializeResponse,
   ServerNotification
 } from "../../.generated/app-server-types/index.js";
@@ -41,8 +41,6 @@ export type {
   ConfigReadResponse,
   GetAccountParams,
   GetAccountResponse,
-  InitializeCapabilities,
-  InitializeParams,
   InitializeResponse,
   ReviewTarget,
   Thread,
@@ -58,6 +56,22 @@ export type {
   UserInput
 };
 
+export type InitializeCapabilities = Partial<RawInitializeCapabilities> & {
+  experimentalApi: boolean;
+  optOutNotificationMethods?: string[] | null;
+};
+export type InitializeParams = Omit<RawInitializeParams, "capabilities"> & {
+  capabilities?: InitializeCapabilities | null;
+};
+export type SyntheticTurnError = {
+  message: string;
+  codexErrorInfo: null;
+  additionalDetails: null;
+};
+export type SyntheticTurn = Pick<Turn, "id" | "status" | "items"> &
+  Partial<Omit<Turn, "id" | "status" | "items" | "error">> & {
+    error: SyntheticTurnError | null;
+  };
 export type ThreadStartParams = Omit<RawThreadStartParams, "persistExtendedHistory">;
 export type ThreadResumeParams = Omit<RawThreadResumeParams, "persistExtendedHistory">;
 

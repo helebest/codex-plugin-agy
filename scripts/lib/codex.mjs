@@ -4,6 +4,8 @@
  * @typedef {import("./app-server-protocol").ConfigReadResponse} ConfigReadResponse
  * @typedef {import("./app-server-protocol").GetAccountResponse} GetAccountResponse
  * @typedef {import("./app-server-protocol").ReviewTarget} ReviewTarget
+ * @typedef {import("./app-server-protocol").SyntheticTurn} SyntheticTurn
+ * @typedef {import("./app-server-protocol").SyntheticTurnError} SyntheticTurnError
  * @typedef {import("./app-server-protocol").ThreadItem} ThreadItem
  * @typedef {import("./app-server-protocol").ThreadResumeParams} ThreadResumeParams
  * @typedef {import("./app-server-protocol").ThreadStartParams} ThreadStartParams
@@ -21,7 +23,7 @@
  *   completion: Promise<TurnCaptureState>,
  *   resolveCompletion: (state: TurnCaptureState) => void,
  *   rejectCompletion: (error: unknown) => void,
- *   finalTurn: Turn | null,
+ *   finalTurn: Turn | SyntheticTurn | null,
  *   completed: boolean,
  *   inferredCompletion: boolean,
  *   finalAnswerSeen: boolean,
@@ -379,15 +381,16 @@ function isStrictUnsupportedMethodError(error) {
 /**
  * @param {string | null} turnId
  * @param {string} message
- * @returns {{ error: { message: string, codexErrorInfo: null, additionalDetails: null }, turn: Turn }}
+ * @returns {{ error: SyntheticTurnError, turn: SyntheticTurn }}
  */
 function buildFailedTurn(turnId, message) {
+  /** @type {SyntheticTurnError} */
   const error = {
     message,
     codexErrorInfo: null,
     additionalDetails: null
   };
-  /** @type {Turn} */
+  /** @type {SyntheticTurn} */
   const turn = {
     id: turnId ?? "turn",
     status: "failed",
@@ -402,7 +405,7 @@ function buildFailedTurn(turnId, message) {
 
 /**
  * @param {TurnCaptureState} state
- * @param {Turn | null} [turn]
+ * @param {Turn | SyntheticTurn | null} [turn]
  * @param {{ inferred?: boolean }} [options]
  */
 function completeTurn(state, turn = null, options = {}) {
